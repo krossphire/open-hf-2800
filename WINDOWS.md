@@ -12,7 +12,7 @@ This guide covers installing and running the standalone Windows 10/11 (64-bit) b
 
 ## 1. Download & Install
 
-Download the latest release from the **[Releases page](https://github.com/krossphire/open-hf-2800/releases/latest)**. Two Windows x64 packages are provided:
+Download the latest release from the **[Releases page](https://github.com/krossphire/open-hf-2800/releases)**. Two Windows x64 packages are provided:
 
 | Package | File Name | Best For |
 | :--- | :--- | :--- |

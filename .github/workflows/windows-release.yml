@@ -61,7 +61,8 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq "tag") {
             $ver = $env:GITHUB_REF_NAME.TrimStart("v")
           } else {
-            $base = python -c "import re, pathlib; m = re.search(r'(?m)^version\s*=\s*\"([^\"]+)\"', pathlib.Path('pyproject.toml').read_text()); print(m.group(1))"
+            $base = python -c "import tomllib, pathlib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text(encoding='utf-8'))['project']['version'])"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to read version from pyproject.toml" }
             $sha = $env:GITHUB_SHA.Substring(0, 7)
             $ver = "$base-dev.$sha"
           }
@@ -129,6 +130,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Download Windows artifacts
         uses: actions/download-artifact@v4
@@ -142,33 +145,62 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           VER="${TAG#v}"
+          UPSTREAM_SHA="$(git log --author='Jason Milldrum' -n 1 --format=%H || true)"
+          UPSTREAM_SHORT="${UPSTREAM_SHA:0:7}"
+          UPSTREAM_LINE=""
+          if [ -n "$UPSTREAM_SHA" ]; then
+            UPSTREAM_LINE="Based on upstream commit [\`${UPSTREAM_SHORT}\`](https://github.com/NT7S/open-hf-2800/commit/${UPSTREAM_SHA}) in [NT7S/open-hf-2800](https://github.com/NT7S/open-hf-2800)."
+          else
+            UPSTREAM_LINE="Built from upstream [NT7S/open-hf-2800](https://github.com/NT7S/open-hf-2800)."
+          fi
+
+          CHECKSUMS="$(cat release-assets/SHA256SUMS-windows-x64.txt)"
+
           cat <<EOF > release_notes.md
           ## open-hf-2800 ${TAG} — Standalone Windows x64 Build
 
-          Standalone Windows 10/11 (64-bit) packages built from upstream [NT7S/open-hf-2800](https://github.com/NT7S/open-hf-2800) (MIT License, Copyright (c) 2026 Jason Milldrum, NT7S). No Python, Rust, or Visual C++ installation is required.
+          Standalone Windows 10/11 (64-bit) packages — no Python, Rust, or Visual C++ installation required.
+
+          ${UPSTREAM_LINE}
 
           ### Downloads
-          - **Installer (recommended, no admin required):** \`open-hf-2800-${VER}-windows-x64-setup.exe\`
+          - **Per-User Installer (recommended, no admin required):** \`open-hf-2800-${VER}-windows-x64-setup.exe\`
           - **Portable ZIP:** \`open-hf-2800-${VER}-windows-x64-portable.zip\`
-          - **Checksums:** \`SHA256SUMS-windows-x64.txt\`
+          - **SHA-256 Checksums:** \`SHA256SUMS-windows-x64.txt\`
+
+          \`\`\`text
+          ${CHECKSUMS}
+          \`\`\`
 
           ### What's Included
           - \`ohf-gui.exe\` — native desktop GUI with live GPU waterfall, constellation, Chat & Files, 4-Slot Rapid QSO, and Winlink/Pat bridge
-          - \`ohf-daemon.exe\` — bundled modem daemon (launched automatically by \`ohf-gui.exe\`)
-          - \`hamlib/rigctld.exe\` & \`hamlib/rigctl.exe\` — official Hamlib 4.7.2 CAT/PTT utilities (LGPL-2.1+ / GPL-2.0+; full license texts and source pointer included in \`THIRD_PARTY_NOTICES.txt\` and \`licenses/hamlib/\`)
+          - \`ohf-daemon.exe\` — bundled modem daemon (launched and supervised automatically by \`ohf-gui.exe\`)
+          - \`hamlib/rigctld.exe\` & \`hamlib/rigctl.exe\` — official Hamlib 4.7.2 CAT/PTT utilities
 
-          ### First-Run Note (SmartScreen)
-          These open-source builds are unsigned, so Windows Defender SmartScreen will show **"Windows protected your PC"** on first run. Click **More info → Run anyway** after optionally verifying the SHA-256 checksum.
+          ### First-Run Note (Windows SmartScreen)
+          These open-source binaries are **unsigned**, so Windows Defender SmartScreen will show **"Windows protected your PC"** on first run. Verify the SHA-256 checksum above if desired, then click **More info → Run anyway**.
 
-          See **[WINDOWS.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/WINDOWS.md)** for full install, audio/ALC, CAT/PTT, and troubleshooting instructions.
+          ### Setup & Documentation
+          See **[WINDOWS.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/WINDOWS.md)** for installation, audio device selection, zero-ALC calibration, CAT/PTT setup (Hamlib \`rigctld\`, FLRIG, Icom CI-V, Serial RTS/DTR, VOX), where config/data/ADIF files live, and troubleshooting.
+
+          ### Licenses & Credits
+          - **\`open-hf-2800\`:** MIT License, Copyright (c) 2026 Jason Milldrum (NT7S) — <https://github.com/NT7S/open-hf-2800>
+          - **Hamlib 4.7.2:** Bundled as standalone external executables (not linked into \`ohf-gui\` or \`ohf-daemon\`). \`libhamlib-4.dll\` is licensed under **LGPL-2.1-or-later** (\`licenses/hamlib/COPYING.LIB.txt\`); \`rigctld.exe\` and \`rigctl.exe\` are licensed under **GPL-2.0-or-later** (\`licenses/hamlib/COPYING.txt\`). Official source archive: <https://github.com/Hamlib/Hamlib/releases/tag/4.7.2>. Full notices are included in \`THIRD_PARTY_NOTICES.txt\`.
           EOF
+
+          PRERELEASE_FLAG=()
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_FLAG=(--prerelease)
+          fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
-            gh release edit "$TAG" --notes-file release_notes.md
+            gh release edit "$TAG" --notes-file release_notes.md "${PRERELEASE_FLAG[@]}"
           else
             gh release create "$TAG" release-assets/* \
               --title "open-hf-2800 ${TAG} (Windows x64)" \
-              --notes-file release_notes.md
+              --notes-file release_notes.md \
+              "${PRERELEASE_FLAG[@]}"
           fi
