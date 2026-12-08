@@ -22,10 +22,12 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
           cache: "pip"
@@ -33,26 +35,32 @@ jobs:
             pyproject.toml
             requirements.txt
 
-      - name: Install Python package and PyInstaller
+      - name: Install pinned Python packages and PyInstaller
         shell: pwsh
         run: |
-          python -m pip install --upgrade pip
-          pip install . pyinstaller
+          python -m pip install "pip==26.3"
+          pip install "setuptools==84.2.1" "numpy==2.5.5" "sounddevice==0.5.6" "pyserial==3.5" "cffi==2.1.1" "pycparser==3.12" "pyinstaller==6.22.3" "pyinstaller-hooks-contrib==2026.11" "altgraph==0.17.5" "pefile==2024.8.26" "pywin32-ctypes==0.2.3"
+          pip install --no-build-isolation --no-deps .
+
+      - name: Run packaging unit checks
+        shell: pwsh
+        run: python packaging/windows/test_packaging_helpers.py
 
       - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: 1.100.1
           targets: x86_64-pc-windows-msvc
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: native
 
       - name: Run Rust workspace unit tests
         shell: pwsh
         working-directory: native
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Determine release version
         id: meta
@@ -111,7 +119,7 @@ jobs:
         run: python packaging/windows/smoke_test.py --version "${{ steps.meta.outputs.version }}"
 
       - name: Upload Windows build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: open-hf-2800-windows-x64-${{ steps.meta.outputs.version }}
           path: |
@@ -129,12 +137,13 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Download Windows artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: open-hf-2800-windows-x64-*
           path: release-assets
@@ -189,6 +198,11 @@ jobs:
           - **\`open-hf-2800\`:** MIT License, Copyright (c) 2026 Jason Milldrum (NT7S) — <https://github.com/NT7S/open-hf-2800>
           - **Hamlib 4.7.2:** Bundled as standalone external executables (not linked into \`ohf-gui\` or \`ohf-daemon\`). \`libhamlib-4.dll\` is licensed under **LGPL-2.1-or-later** (\`licenses/hamlib/COPYING.LIB.txt\`); \`rigctld.exe\` and \`rigctl.exe\` are licensed under **GPL-2.0-or-later** (\`licenses/hamlib/COPYING.txt\`). Official source archive: <https://github.com/Hamlib/Hamlib/releases/tag/4.7.2>. Full notices are included in \`THIRD_PARTY_NOTICES.txt\`.
           EOF
+
+          if [ -f packaging/windows/release-changes.md ]; then
+            printf '\n' >> release_notes.md
+            cat packaging/windows/release-changes.md >> release_notes.md
+          fi
 
           PRERELEASE_FLAG=()
           if [[ "$TAG" == *-* ]]; then

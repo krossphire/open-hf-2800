@@ -13,6 +13,8 @@ import sys
 import urllib.request
 import zipfile
 
+from stage_licenses import stage_all_licenses
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKAGING_DIR = Path(__file__).resolve().parent
 
@@ -48,10 +50,20 @@ def read_pyproject_version() -> str:
 
 
 def to_numeric_version(version: str) -> str:
-    nums = [int(tok) for tok in re.findall(r"\d+", version.split("-")[0])]
-    while len(nums) < 4:
+    """Map a release string to a four-part Windows file version.
+
+    `0.3.2-beta-win.2` becomes `0.3.2.2` so a later Windows package compares
+    as newer than `0.3.2-beta-win.1` (`0.3.2.1`). Tags without `win.N` use 0.
+    """
+    base = version.split("-", 1)[0]
+    nums = [int(tok) for tok in re.findall(r"\d+", base)]
+    while len(nums) < 3:
         nums.append(0)
-    return ".".join(str(n) for n in nums[:4])
+    win = re.search(r"(?i)(?:^|-)win\.(\d+)", version)
+    fourth = int(win.group(1)) if win else 0
+    if fourth > 65535:
+        raise RuntimeError(f"Windows file-version revision is too large: {fourth}")
+    return ".".join(str(n) for n in (*nums[:3], fourth))
 
 
 def sha256_file(path: Path) -> str:
@@ -73,7 +85,7 @@ def build_gui(crt_static: bool = True) -> Path:
         existing = env.get("RUSTFLAGS", "").strip()
         flag = "-C target-feature=+crt-static"
         env["RUSTFLAGS"] = f"{existing} {flag}".strip() if existing else flag
-    run(["cargo", "build", "--release", "-p", "ohf-gui"], cwd=REPO_ROOT / "native", env=env)
+    run(["cargo", "build", "--locked", "--release", "-p", "ohf-gui"], cwd=REPO_ROOT / "native", env=env)
     gui_exe = REPO_ROOT / "native" / "target" / "release" / "ohf-gui.exe"
     if not gui_exe.is_file():
         raise FileNotFoundError(f"Expected built GUI executable at {gui_exe}")
@@ -138,6 +150,40 @@ def stage_hamlib(zip_path: Path, stage_dir: Path) -> None:
             (licenses_dir / name).write_bytes(zf.read(member))
 
 
+def write_inno_script(
+    work_dir: Path,
+    version: str,
+    numeric_version: str,
+    stage_dir: Path,
+    release_dir: Path,
+    output_base: str,
+) -> Path:
+    """Compile via a generated script so paths with spaces survive ISCC's parser."""
+    if re.search(r'["\r\n]', version) or re.search(r'["\r\n]', output_base):
+        raise RuntimeError("version contains characters that are unsafe in the installer script")
+
+    def iss_path(path: Path) -> str:
+        return str(path.resolve()).replace("\\", "/")
+
+    script = work_dir / "compile.iss"
+    include = iss_path(PACKAGING_DIR / "open-hf-2800.iss")
+    script.write_text(
+        "\n".join(
+            [
+                f'#define AppVersion "{version}"',
+                f'#define NumericVersion "{numeric_version}"',
+                f'#define StageDir "{iss_path(stage_dir)}"',
+                f'#define OutputDir "{iss_path(release_dir)}"',
+                f'#define OutputBaseFilename "{output_base}"',
+                f'#include "{include}"',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return script
+
+
 def find_iscc() -> Path:
     found = shutil.which("iscc") or shutil.which("ISCC")
     if found:
@@ -198,6 +244,7 @@ def main(argv: list[str] | None = None) -> int:
     shutil.copy2(REPO_ROOT / "LICENSE", stage_dir / "LICENSE")
     shutil.copy2(PACKAGING_DIR / "THIRD_PARTY_NOTICES.txt", stage_dir / "THIRD_PARTY_NOTICES.txt")
     shutil.copy2(REPO_ROOT / "WINDOWS.md", stage_dir / "WINDOWS.md")
+    stage_all_licenses(stage_dir)
 
     bundle_stem = f"open-hf-2800-{version}-windows-x64"
     portable_zip = release_dir / f"{bundle_stem}-portable.zip"
@@ -208,18 +255,16 @@ def main(argv: list[str] | None = None) -> int:
     if not args.skip_installer:
         iscc = find_iscc()
         setup_base = f"{bundle_stem}-setup"
-        run(
-            [
-                str(iscc),
-                f"/DAppVersion={version}",
-                f"/DNumericVersion={numeric_version}",
-                f"/DStageDir={stage_dir}",
-                f"/DOutputDir={release_dir}",
-                f"/DOutputBaseFilename={setup_base}",
-                str(PACKAGING_DIR / "open-hf-2800.iss"),
-            ],
-            cwd=REPO_ROOT,
+        work_dir.mkdir(parents=True, exist_ok=True)
+        compile_script = write_inno_script(
+            work_dir,
+            version,
+            numeric_version,
+            stage_dir,
+            release_dir,
+            setup_base,
         )
+        run([str(iscc), str(compile_script)], cwd=REPO_ROOT)
         setup_exe = release_dir / f"{setup_base}.exe"
         if not setup_exe.is_file():
             raise FileNotFoundError(f"Expected Inno Setup output at {setup_exe}")
