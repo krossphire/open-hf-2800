@@ -1,0 +1,14 @@
+OpenSSL 3.0.16
+Copyright 1998-2025 The OpenSSL Project Authors. All Rights Reserved.
+
+This product includes software developed by the OpenSSL Project
+for use in the OpenSSL Toolkit (https://www.openssl.org/).
+
+open-hf-2800 bundles libcrypto-3.dll and libssl-3.dll from the official
+CPython 3.12 Windows build, which reports OpenSSL 3.0.16. Those DLLs are
+licensed under the Apache License, Version 2.0 (see LICENSE.txt in this
+directory). OpenSSL 3.0.16 does not ship a separate NOTICE file; this
+attribution notice was written for the Windows package.
+
+Source for this OpenSSL version:
+https://github.com/openssl/openssl/releases/tag/openssl-3.0.16

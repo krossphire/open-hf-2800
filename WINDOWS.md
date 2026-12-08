@@ -169,6 +169,8 @@ If you launch with a named rig profile (`ohf-gui.exe --profile rig2`), it uses `
   - Only one Windows application can open a serial COM port at a time. Close any other program using that port, or use **FLRIG** or **Hamlib `rigctld`** so multiple programs can share CAT/PTT.
 - **SmartScreen or antivirus blocks `ohf-daemon.exe` or `ohf-gui.exe`:**
   - Unsigned PyInstaller bundles can occasionally trigger heuristic warnings. Confirm the file's SHA-256 matches `SHA256SUMS-windows-x64.txt` from the GitHub Release; if needed, add an exclusion for `%LOCALAPPDATA%\Programs\open-hf-2800` in Windows Security.
+- **`ohf-daemon.exe` is still in Task Manager after the window closes:**
+  - Closing `ohf-gui` closes the modem's control pipe. The bundled daemon treats that as "unkey and exit." If a copy is still listed, end that task. A transmission already in progress is also forced off by the 15-second PTT watchdog while the daemon process is still alive. `ohf-gui` does not start `rigctld`; a Hamlib window you opened yourself keeps running until you close it.
 - **Testing audio devices or Hamlib from the command line:**
   - Open **Start Menu → open-hf-2800 → open-hf-2800 Command Prompt (CLI & Hamlib)** and run:
     ```cmd
@@ -186,4 +188,4 @@ If you launch with a named rig profile (`ohf-gui.exe --profile rig2`), it uses `
 
 - **`open-hf-2800`:** Copyright (c) 2026 Jason Milldrum (NT7S), licensed under the **MIT License** (`LICENSE`). Upstream project: <https://github.com/NT7S/open-hf-2800>.
 - **Hamlib 4.7.2 (`hamlib\rigctld.exe`, `hamlib\rigctl.exe`, `hamlib\libhamlib-4.dll`):** Bundled as standalone external executables (not linked into `ohf-gui` or `ohf-daemon`). `libhamlib-4.dll` is licensed under **LGPL-2.1-or-later** (`licenses\hamlib\COPYING.LIB.txt`); `rigctld.exe` and `rigctl.exe` are licensed under **GPL-2.0-or-later** (`licenses\hamlib\COPYING.txt`). Official source code: <https://github.com/Hamlib/Hamlib/releases/tag/4.7.2>.
-- Full third-party component notices are included in **`THIRD_PARTY_NOTICES.txt`** alongside the installed binaries.
+- **Other bundled components** (CPython, OpenSSL, libffi, NumPy, PortAudio, pyserial, and the Rust crates and fonts inside `ohf-gui.exe`) have their license texts under `licenses\` and are summarized in **`THIRD_PARTY_NOTICES.txt`**.

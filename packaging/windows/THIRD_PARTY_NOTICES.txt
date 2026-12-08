@@ -31,26 +31,47 @@ libraries so operators can use Hamlib CAT/PTT without a separate installation.
 
 Runtime DLLs shipped inside `hamlib\` from the official Hamlib 4.7.2 Windows
 x64 build (`hamlib-w64-4.7.2.zip`):
-- `libusb-1.0.dll` — libusb (LGPL-2.1-or-later), https://libusb.info/
-- `libgcc_s_seh-1.dll` — GCC Runtime Library (GPL-3.0-or-later with GCC
-  Runtime Library Exception), https://gcc.gnu.org/
-- `libwinpthread-1.dll` — MinGW-w64 winpthreads (MIT / BSD-style),
+- `libusb-1.0.dll` — libusb, Copyright (c) libusb authors, LGPL-2.1-or-later.
+  License text: `licenses\libusb\COPYING`. https://libusb.info/
+  The DLL is separate and can be replaced.
+- `libgcc_s_seh-1.dll` — GCC Runtime Library, GPL-3.0-or-later with the GCC
+  Runtime Library Exception 3.1 (`licenses\gcc-runtime\COPYING.RUNTIME`).
+  https://gcc.gnu.org/
+- `libwinpthread-1.dll` — MinGW-w64 winpthreads, MIT, plus Lockless Inc.
+  code under a BSD-style license. Text: `licenses\winpthreads\COPYING`.
   https://www.mingw-w64.org/
 
 
 Bundled Python Daemon Runtime (`_internal\`)
 --------------------------------------------
-`ohf-daemon.exe` is frozen using PyInstaller and bundles the following core
-open-source components:
-- CPython — Python Software Foundation License v2 (https://www.python.org/)
-- NumPy — BSD 3-Clause License (https://numpy.org/)
-- python-sounddevice — MIT License (https://python-sounddevice.readthedocs.io/)
-- PortAudio (`libportaudio64bit.dll`) — MIT License (https://www.portaudio.com/)
-- pyserial — BSD 3-Clause License (https://github.com/pyserial/pyserial)
+`ohf-daemon.exe` is frozen with PyInstaller 6.22.3. This package keeps
+`libportaudio64bit.dll` (MME, DirectSound, WDM/KS, and WASAPI). It does not
+ship PortAudio's ASIO build or the 32-bit, ARM64, or macOS PortAudio binaries.
+Full texts:
+
+- CPython — Python Software Foundation License.
+  `licenses\python\LICENSE.txt`. https://www.python.org/
+- OpenSSL 3.0.16 (`libcrypto-3.dll`, `libssl-3.dll`) — Apache-2.0.
+  `licenses\openssl\LICENSE.txt` and `licenses\openssl\NOTICE.txt`.
+  https://www.openssl.org/
+- libffi — MIT. `licenses\libffi\LICENSE`. https://github.com/libffi/libffi
+- cffi — MIT. `licenses\cffi\`
+- NumPy and its bundled OpenBLAS — BSD-3-Clause. `licenses\numpy\`
+- python-sounddevice — MIT. `licenses\sounddevice\`
+- PortAudio (`libportaudio64bit.dll`) — MIT, Copyright (c) 1999-2006
+  Ross Bencina and Phil Burk. `licenses\portaudio\LICENSE.txt`.
+  https://www.portaudio.com/
+- pyserial — BSD-3-Clause. `licenses\pyserial\LICENSE.txt`.
+  https://github.com/pyserial/pyserial
 
 
 Native Desktop GUI (`ohf-gui.exe`)
 ----------------------------------
-Built from the upstream Rust workspace (`native/`) using open-source crates
-including `eframe`/`egui`, `wgpu`, `serde`, `toml`, `directories`, `chrono`,
-`zip`, and `rfd` (MIT / Apache-2.0 dual-licensed or MIT-licensed).
+Built from the upstream Rust workspace (`native/`) and statically linked
+with the crates listed in `licenses\rust\CRATES.txt`. Those crates are
+MIT, Apache-2.0, MIT OR Apache-2.0, BSD, BSL-1.0, ISC, Zlib, CC0-1.0,
+Unicode-3.0, or MPL-2.0. `option-ext` is MPL-2.0 only; its license and
+source files are copied under `licenses\rust\`. The egui default fonts
+(OFL-1.1, Ubuntu Font License, Hack, and the emoji icon font) have their
+license texts under `licenses\rust\epaint_default_fonts-*\fonts\`.
+No GPL-family crate is statically linked into `ohf-gui.exe`.
