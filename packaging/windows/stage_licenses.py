@@ -36,12 +36,13 @@ FONT_LICENSE_NAMES = (
 )
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def normalize_newlines(data: bytes) -> bytes:
+    """LF form of a text file. Windows checkouts rewrite committed LF as CRLF."""
+    return data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+
+def sha256_text_file(path: Path) -> str:
+    return hashlib.sha256(normalize_newlines(path.read_bytes())).hexdigest()
 
 
 def _is_copyleft(token: str) -> bool:
@@ -89,11 +90,12 @@ def license_is_mpl_only(spdx: str) -> bool:
 def _copy_verified(rel: str, dest: Path) -> None:
     src = VENDORED_DIR / rel
     expected = VENDORED_SHA256[rel]
-    actual = sha256_file(src)
+    data = normalize_newlines(src.read_bytes())
+    actual = hashlib.sha256(data).hexdigest()
     if actual != expected:
         raise RuntimeError(f"Vendored license hash mismatch for {rel}: expected {expected}, got {actual}")
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, dest)
+    dest.write_bytes(data)
 
 
 def stage_vendored_licenses(licenses_dir: Path) -> None:

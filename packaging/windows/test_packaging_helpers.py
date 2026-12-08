@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import unittest
 
 from build_windows import to_numeric_version
-from stage_licenses import license_is_mpl_only, license_requires_copyleft
+from stage_licenses import (
+    VENDORED_DIR,
+    VENDORED_SHA256,
+    license_is_mpl_only,
+    license_requires_copyleft,
+    normalize_newlines,
+    sha256_text_file,
+)
 
 
 class VersionTests(unittest.TestCase):
@@ -41,6 +49,13 @@ class LicenseExpressionTests(unittest.TestCase):
         self.assertTrue(license_is_mpl_only("MPL-2.0"))
         self.assertFalse(license_is_mpl_only("MIT OR MPL-2.0"))
         self.assertFalse(license_requires_copyleft("MPL-2.0"))
+
+    def test_crlf_checkout_matches_lf_license_hash(self) -> None:
+        rel = "portaudio/LICENSE.txt"
+        path = VENDORED_DIR / rel
+        self.assertEqual(sha256_text_file(path), VENDORED_SHA256[rel])
+        crlf = path.read_bytes().replace(b"\n", b"\r\n")
+        self.assertEqual(hashlib.sha256(normalize_newlines(crlf)).hexdigest(), VENDORED_SHA256[rel])
 
 
 if __name__ == "__main__":
