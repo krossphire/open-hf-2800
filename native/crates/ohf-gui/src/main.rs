@@ -1,5 +1,7 @@
 //! `ohf-gui` — High-refresh-rate (60-144+ Hz) native `egui`/`wgpu` operator client for `open-hf-2800`.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod demo_seed;
 mod rf_deck;
 mod ui;

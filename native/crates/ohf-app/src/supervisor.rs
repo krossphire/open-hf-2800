@@ -1,8 +1,9 @@
 //! Supervised local daemon launcher (`ohf-modemd` or Python `ohf-daemon --supervised`).
 
 use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -27,15 +28,25 @@ pub enum SupervisorError {
     ReadyTimeout,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum DaemonLaunch {
     Direct(PathBuf),
     PythonScript { python: PathBuf, script: PathBuf },
 }
 
-fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+#[cfg(windows)]
+fn configure_child_command(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn configure_child_command(_cmd: &mut Command) {}
+
+fn find_in_path_var(name: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
+    let path_var = path_var?;
+    for dir in std::env::split_paths(path_var) {
         let candidate = dir.join(name);
         if candidate.is_file() {
             return Some(candidate);
@@ -52,12 +63,24 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
 }
 
 fn discover_daemon(cfg: &ClientConfig) -> Result<DaemonLaunch, SupervisorError> {
+    let exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    let path_var = std::env::var_os("PATH");
+    discover_daemon_with(cfg, exe.as_deref(), cwd.as_deref(), path_var.as_deref())
+}
+
+fn discover_daemon_with(
+    cfg: &ClientConfig,
+    current_exe: Option<&Path>,
+    cwd: Option<&Path>,
+    path_var: Option<&OsStr>,
+) -> Result<DaemonLaunch, SupervisorError> {
     if !cfg.daemon_cmd.trim().is_empty() {
         let p = PathBuf::from(cfg.daemon_cmd.trim());
         if p.is_file() {
             return Ok(DaemonLaunch::Direct(p));
         }
-        if let Some(found) = find_in_path(cfg.daemon_cmd.trim()) {
+        if let Some(found) = find_in_path_var(cfg.daemon_cmd.trim(), path_var) {
             return Ok(DaemonLaunch::Direct(found));
         }
         return Err(SupervisorError::NotFound(format!(
@@ -66,27 +89,25 @@ fn discover_daemon(cfg: &ClientConfig) -> Result<DaemonLaunch, SupervisorError> 
         )));
     }
 
-    // 1. Sibling `ohf-modemd` next to the GUI executable (Phase 4 native releases)
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for name in ["ohf-modemd", "ohf-modemd.exe"] {
-                let sibling = dir.join(name);
-                if sibling.is_file() {
-                    return Ok(DaemonLaunch::Direct(sibling));
-                }
+    // 1. Sibling `ohf-modemd` (Phase 4 native) or bundled `ohf-daemon` next to the GUI executable
+    if let Some(dir) = current_exe.and_then(|exe| exe.parent()) {
+        for name in ["ohf-modemd", "ohf-modemd.exe", "ohf-daemon", "ohf-daemon.exe"] {
+            let sibling = dir.join(name);
+            if sibling.is_file() {
+                return Ok(DaemonLaunch::Direct(sibling));
             }
         }
     }
 
     // 2. Repo-local virtualenv `.venv/bin/ohf-daemon` (relative to cwd or executable)
     let mut roots: Vec<PathBuf> = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd.clone());
+    if let Some(cwd) = cwd {
+        roots.push(cwd.to_path_buf());
         if let Some(p) = cwd.parent() {
             roots.push(p.to_path_buf());
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = current_exe {
         let mut cur = exe.parent();
         for _ in 0..4 {
             if let Some(d) = cur {
@@ -110,10 +131,10 @@ fn discover_daemon(cfg: &ClientConfig) -> Result<DaemonLaunch, SupervisorError> 
     }
 
     // 3. `ohf-modemd` or `ohf-daemon` on PATH
-    if let Some(p) = find_in_path("ohf-modemd") {
+    if let Some(p) = find_in_path_var("ohf-modemd", path_var) {
         return Ok(DaemonLaunch::Direct(p));
     }
-    if let Some(p) = find_in_path("ohf-daemon") {
+    if let Some(p) = find_in_path_var("ohf-daemon", path_var) {
         return Ok(DaemonLaunch::Direct(p));
     }
 
@@ -121,12 +142,15 @@ fn discover_daemon(cfg: &ClientConfig) -> Result<DaemonLaunch, SupervisorError> 
     for base in &roots {
         let script = base.join("modem").join("ohf_daemon.py");
         if script.is_file() {
-            let venv_py = base.join(".venv/bin/python");
-            let python = if venv_py.is_file() {
-                venv_py
+            let venv_py_unix = base.join(".venv/bin/python");
+            let venv_py_win = base.join(".venv/Scripts/python.exe");
+            let python = if venv_py_unix.is_file() {
+                venv_py_unix
+            } else if venv_py_win.is_file() {
+                venv_py_win
             } else {
-                find_in_path("python3")
-                    .or_else(|| find_in_path("python"))
+                find_in_path_var("python3", path_var)
+                    .or_else(|| find_in_path_var("python", path_var))
                     .unwrap_or_else(|| PathBuf::from("python3"))
             };
             return Ok(DaemonLaunch::PythonScript { python, script });
@@ -157,6 +181,7 @@ pub fn probe_local_devices(cfg: &ClientConfig) -> (Vec<AudioDeviceInfo>, Vec<Aud
                 c
             }
         };
+        configure_child_command(&mut cmd);
         if let Ok(out) = cmd.output() {
             if out.status.success() {
                 if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
@@ -337,6 +362,7 @@ impl SupervisedDaemon {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        configure_child_command(&mut cmd);
 
         let mut child = cmd.spawn()?;
         let stdin_guard = child.stdin.take();
@@ -455,5 +481,96 @@ impl SupervisedDaemon {
 impl Drop for SupervisedDaemon {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_test_dir(label: &str) -> PathBuf {
+        let id = NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ohf_supervisor_test_{label}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn discovers_bundled_sibling_daemon_without_venv() {
+        let root = temp_test_dir("bundled");
+        let gui = root.join("ohf-gui.exe");
+        let daemon = root.join("ohf-daemon.exe");
+        fs::write(&gui, b"").unwrap();
+        fs::write(&daemon, b"").unwrap();
+
+        let cfg = ClientConfig::default();
+        let found = discover_daemon_with(&cfg, Some(&gui), Some(&root), None).unwrap();
+        assert_eq!(found, DaemonLaunch::Direct(daemon));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sibling_modemd_takes_precedence_over_bundled_daemon() {
+        let root = temp_test_dir("modemd_prec");
+        let gui = root.join("ohf-gui.exe");
+        let modemd = root.join("ohf-modemd.exe");
+        let daemon = root.join("ohf-daemon.exe");
+        fs::write(&gui, b"").unwrap();
+        fs::write(&modemd, b"").unwrap();
+        fs::write(&daemon, b"").unwrap();
+
+        let cfg = ClientConfig::default();
+        let found = discover_daemon_with(&cfg, Some(&gui), Some(&root), None).unwrap();
+        assert_eq!(found, DaemonLaunch::Direct(modemd));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dev_mode_venv_still_discovered_when_no_sibling_daemon() {
+        let root = temp_test_dir("dev_venv");
+        let target_dir = root.join("native").join("target").join("release");
+        let venv_scripts = root.join(".venv").join("Scripts");
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::create_dir_all(&venv_scripts).unwrap();
+
+        let gui = target_dir.join("ohf-gui.exe");
+        let venv_daemon = venv_scripts.join("ohf-daemon.exe");
+        fs::write(&gui, b"").unwrap();
+        fs::write(&venv_daemon, b"").unwrap();
+
+        let cfg = ClientConfig::default();
+        let found = discover_daemon_with(&cfg, Some(&gui), Some(&target_dir), None).unwrap();
+        assert_eq!(found, DaemonLaunch::Direct(venv_daemon));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_daemon_cmd_overrides_sibling_and_venv() {
+        let root = temp_test_dir("override");
+        let gui = root.join("ohf-gui.exe");
+        let sibling = root.join("ohf-daemon.exe");
+        let custom = root.join("custom-daemon.exe");
+        fs::write(&gui, b"").unwrap();
+        fs::write(&sibling, b"").unwrap();
+        fs::write(&custom, b"").unwrap();
+
+        let mut cfg = ClientConfig::default();
+        cfg.daemon_cmd = custom.to_string_lossy().into_owned();
+        let found = discover_daemon_with(&cfg, Some(&gui), Some(&root), None).unwrap();
+        assert_eq!(found, DaemonLaunch::Direct(custom));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
