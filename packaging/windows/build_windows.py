@@ -203,7 +203,11 @@ def create_portable_zip(stage_dir: Path, folder_name: str, out_zip: Path) -> Non
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     if out_zip.exists():
         out_zip.unlink()
-    with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    # crates.io stamps many license files at 1973-11-29. strict_timestamps=False
+    # clamps those to 1980-01-01 instead of rejecting the portable zip.
+    with zipfile.ZipFile(
+        out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9, strict_timestamps=False
+    ) as zf:
         for path in sorted(stage_dir.rglob("*")):
             if path.is_file():
                 arcname = Path(folder_name) / path.relative_to(stage_dir)

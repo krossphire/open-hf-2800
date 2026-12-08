@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import tempfile
 import unittest
+import zipfile
+from pathlib import Path
 
-from build_windows import to_numeric_version
+from build_windows import create_portable_zip, to_numeric_version
 from stage_licenses import (
     VENDORED_DIR,
     VENDORED_SHA256,
@@ -24,6 +28,21 @@ class VersionTests(unittest.TestCase):
     def test_plain_version_uses_zero_revision(self) -> None:
         self.assertEqual(to_numeric_version("0.3.2"), "0.3.2.0")
         self.assertEqual(to_numeric_version("0.3.2-dev.abc1234"), "0.3.2.0")
+
+
+class PortableZipTests(unittest.TestCase):
+    def test_pre_1980_crate_timestamp_is_clamped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp) / "stage" / "licenses"
+            stage.mkdir(parents=True)
+            src = stage / "LICENSE"
+            src.write_bytes(b"mit\n")
+            os.utime(src, (1, 1))
+            out = Path(tmp) / "out.zip"
+            create_portable_zip(stage.parent, "bundle", out)
+            with zipfile.ZipFile(out) as zf:
+                self.assertEqual(zf.read("bundle/licenses/LICENSE"), b"mit\n")
+                self.assertGreaterEqual(zf.getinfo("bundle/licenses/LICENSE").date_time[0], 1980)
 
 
 class LicenseExpressionTests(unittest.TestCase):
