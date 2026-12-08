@@ -1,0 +1,56 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+============================================
+
+open-hf-2800
+------------
+Copyright (c) 2026 Jason Milldrum (NT7S)
+License: MIT License (see LICENSE in this directory)
+Upstream repository: https://github.com/NT7S/open-hf-2800
+Windows packaging fork: https://github.com/krossphire/open-hf-2800
+
+
+Hamlib 4.7.2 (rigctld.exe, rigctl.exe, libhamlib-4.dll)
+-------------------------------------------------------
+Bundled in the `hamlib\` subdirectory as standalone executables and runtime
+libraries so operators can use Hamlib CAT/PTT without a separate installation.
+`ohf-gui` and `ohf-daemon` do not link against Hamlib; they communicate with
+`rigctld.exe` over localhost TCP as a separate process.
+
+- Hamlib libraries (`libhamlib-4.dll`):
+  GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later).
+  Full license text: `licenses\hamlib\COPYING.LIB.txt`
+- Hamlib command-line utilities (`rigctld.exe`, `rigctl.exe`):
+  GNU General Public License v2 or later (GPL-2.0-or-later).
+  Full license text: `licenses\hamlib\COPYING.txt`
+- Hamlib copyright and contributor notices:
+  `licenses\hamlib\LICENSE.txt` and `licenses\hamlib\AUTHORS.txt`
+- Official Hamlib 4.7.2 source code and release archive:
+  https://github.com/Hamlib/Hamlib/releases/tag/4.7.2
+  (source tarball: hamlib-4.7.2.tar.gz)
+  Project homepage: https://hamlib.github.io/
+
+Runtime DLLs shipped inside `hamlib\` from the official Hamlib 4.7.2 Windows
+x64 build (`hamlib-w64-4.7.2.zip`):
+- `libusb-1.0.dll` — libusb (LGPL-2.1-or-later), https://libusb.info/
+- `libgcc_s_seh-1.dll` — GCC Runtime Library (GPL-3.0-or-later with GCC
+  Runtime Library Exception), https://gcc.gnu.org/
+- `libwinpthread-1.dll` — MinGW-w64 winpthreads (MIT / BSD-style),
+  https://www.mingw-w64.org/
+
+
+Bundled Python Daemon Runtime (`_internal\`)
+--------------------------------------------
+`ohf-daemon.exe` is frozen using PyInstaller and bundles the following core
+open-source components:
+- CPython — Python Software Foundation License v2 (https://www.python.org/)
+- NumPy — BSD 3-Clause License (https://numpy.org/)
+- python-sounddevice — MIT License (https://python-sounddevice.readthedocs.io/)
+- PortAudio (`libportaudio64bit.dll`) — MIT License (https://www.portaudio.com/)
+- pyserial — BSD 3-Clause License (https://github.com/pyserial/pyserial)
+
+
+Native Desktop GUI (`ohf-gui.exe`)
+----------------------------------
+Built from the upstream Rust workspace (`native/`) using open-source crates
+including `eframe`/`egui`, `wgpu`, `serde`, `toml`, `directories`, `chrono`,
+`zip`, and `rfd` (MIT / Apache-2.0 dual-licensed or MIT-licensed).
