@@ -67,6 +67,27 @@ a = Analysis(
     noarchive=False,
 )
 
+# sounddevice's PyInstaller hook collects every file under portaudio-binaries,
+# including ASIO and other-arch libraries, after the lists above are filtered.
+def _keep_toc_entry(entry):
+    dest = entry[0]
+    src = entry[1] if len(entry) > 1 else ""
+    return _keep_bundled_file(dest) and _keep_bundled_file(src)
+
+
+a.binaries[:] = [entry for entry in a.binaries if _keep_toc_entry(entry)]
+a.datas[:] = [entry for entry in a.datas if _keep_toc_entry(entry)]
+
+bundled_names = [
+    str(entry[0]).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for entry in (*a.binaries, *a.datas)
+]
+if "libportaudio64bit.dll" not in bundled_names:
+    raise SystemExit("libportaudio64bit.dll was dropped while filtering PortAudio binaries")
+unexpected = sorted(name for name in bundled_names if "portaudio" in name and name != "libportaudio64bit.dll")
+if unexpected:
+    raise SystemExit(f"PortAudio filter left unexpected files: {unexpected}")
+
 pyz = PYZ(a.pure)
 
 exe = EXE(
