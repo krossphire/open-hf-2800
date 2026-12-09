@@ -135,6 +135,12 @@ pub struct ClientConfig {
     pub rigctld_rig_path: String,
     /// Serial baud for the managed rigctld (0 = Hamlib default; unused for TCP rigs).
     pub rigctld_serial_speed: u32,
+    /// BUSY detector sensitivity: "normal" (defaults) or "low" (+3 dB thresholds, 7-of-9 hops).
+    #[serde(default = "default_busy_sensitivity")]
+    pub busy_sensitivity: String,
+    /// Advanced: extra dB added to the BUSY thresholds on top of the preset.
+    #[serde(default)]
+    pub busy_threshold_offset_db: f32,
     /// Auto-expire a pending transmission held by BUSY / TX Hold after this many seconds.
     /// `None` (key absent, blank in Setup, or 0) = never auto-expire. This is the default.
     #[serde(default)]
@@ -230,6 +236,8 @@ impl Default for ClientConfig {
             rigctld_model: RIGCTLD_PRESETS[0].model,
             rigctld_rig_path: RIGCTLD_PRESETS[0].rig_path.into(),
             rigctld_serial_speed: 0,
+            busy_sensitivity: default_busy_sensitivity(),
+            busy_threshold_offset_db: 0.0,
             tx_expire_sec: None,
             serial_port: "/dev/ttyUSB0".into(),
             civ_port: if cfg!(windows) { "COM3".into() } else { "/dev/ttyUSB0".into() },
@@ -289,6 +297,9 @@ fn sanitize_profile(name: &str) -> String {
         .collect()
 }
 
+fn default_busy_sensitivity() -> String {
+    "normal".to_string()
+}
 
 /// Longest auto-expire accepted in Setup (24 hours).
 pub const TX_EXPIRE_MAX_SEC: f32 = 86_400.0;

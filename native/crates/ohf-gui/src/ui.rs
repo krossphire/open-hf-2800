@@ -1584,6 +1584,28 @@ impl OhfGuiApp {
                     audio_device_picker(ui, "aout_pick", &mut cfg.audio_out, &audio_out_list, devices_probing);
                     ui.end_row();
 
+                    ui.label("BUSY Sensitivity:");
+                    ui.horizontal(|ui| {
+                        let low = cfg.busy_sensitivity.eq_ignore_ascii_case("low");
+                        if ui.selectable_label(!low, "Normal").clicked() {
+                            cfg.busy_sensitivity = "normal".into();
+                        }
+                        if ui
+                            .selectable_label(low, "Low")
+                            .on_hover_text(
+                                "Raises the BUSY wideband/tonal/peak thresholds by 3 dB and needs 7 of 9 hops, \
+                                 so band-noise swells are less likely to hold TX. Real signals still read busy.",
+                            )
+                            .clicked()
+                        {
+                            cfg.busy_sensitivity = "low".into();
+                        }
+                        ui.label("Extra offset (dB):");
+                        ui.add(egui::DragValue::new(&mut cfg.busy_threshold_offset_db).speed(0.5).range(-6.0..=12.0))
+                            .on_hover_text("Advanced: added to the preset's thresholds.");
+                    });
+                    ui.end_row();
+
                     ui.label("Auto-expire pending TX (seconds):");
                     ui.horizontal(|ui| {
                         let resp = ui.add(

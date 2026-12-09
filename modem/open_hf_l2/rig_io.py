@@ -122,6 +122,12 @@ class BaseRigBackend:
         """Modem (re)start: lift the stop latch set by `stop_tx()` so an in-process restart can transmit."""
         self._tx_stopped = False
 
+    def reset_busy_baseline(self) -> None:
+        """QSY / band / mode change: make the channel-busy detector relearn its adaptive baselines."""
+        det = getattr(getattr(self, "_detector", None), "busy_detector", None)
+        req = getattr(det, "request_adaptive_reset", None)
+        if callable(req):
+            req()
 
     def _begin_simple_tx(self) -> bool:
         """For backends without PTT hardware: honor TX Hold / Stop and reset the per-burst abort flags."""
@@ -189,6 +195,61 @@ class BaseRigBackend:
 # ---------------------------------------------------------------------------
 
 
+class _StatBaseline:
+    """Rolling noise baseline for one detector statistic (the tonal or the peak excess, in dB).
+
+    On a quiet channel these statistics are maxima over ~30 sub-bands, so their level and spread depend on
+    the receiver audio: FFT size, averaging, and how "lumpy" the noise is (a Flex DAX floor on a dummy load
+    tripped the old fixed +9 / +8 dB thresholds most of the time; white noise sits near +6 / +2 dB).
+
+    The baseline is `p50 + k * (p50 - p10)`: only the lower half of the distribution sets the spread, so
+    traffic present less than about half the window (default 240 s) cannot drag it up. `k` is calibrated
+    on white and lumpy Gaussian noise at FFT sizes 1024-4096 so the baseline lands at or above the
+    per-hop 99th percentile (tonal, k = 2.6) or 99.9th percentile (peak, k = 4.3, the 0.2 s mean is
+    strongly correlated hop to hop, so one exceedance tends to last the 5-of-7 vote).
+    """
+
+    def __init__(self, maxlen: int, min_samples: int, k_spread: float) -> None:
+        self._ring = np.zeros(max(16, int(maxlen)), dtype=np.float32)
+        self._n = 0
+        self._pos = 0
+        self.min_samples = max(8, int(min_samples))
+        self.k_spread = float(k_spread)
+        self.baseline_db: float | None = None
+        self.p50_db: float | None = None
+        self.spread_db: float | None = None
+
+    @property
+    def count(self) -> int:
+        return self._n
+
+    def add(self, v: float) -> None:
+        if not math.isfinite(v):
+            return
+        self._ring[self._pos] = v
+        self._pos = (self._pos + 1) % len(self._ring)
+        if self._n < len(self._ring):
+            self._n += 1
+
+    def recompute(self) -> float | None:
+        if self._n < self.min_samples:
+            self.baseline_db = None
+            return None
+        p10, p50 = (float(v) for v in np.percentile(self._ring[: self._n], [10.0, 50.0]))
+        spread = max(p50 - p10, 0.05)
+        self.baseline_db = p50 + self.k_spread * spread
+        self.p50_db = p50
+        self.spread_db = spread
+        return self.baseline_db
+
+    def reset(self) -> None:
+        self._n = 0
+        self._pos = 0
+        self.baseline_db = None
+        self.p50_db = None
+        self.spread_db = None
+
+
 class ChannelBusyDetector:
     """Mode-independent SSB passband channel-busy detector for LBT & Winlink BUSY.
 
@@ -209,6 +270,16 @@ class ChannelBusyDetector:
          after strong bursts or falling edges so slow AGC (1–2 s release) never jams BUSY.
       5. 5-of-7 hop persistence rejects <20 ms QRN impulses, 0.5 s hang bridges CW/SSB gaps, and
          `clear_busy_hang()` releases immediately after a decoded frame from the active session peer.
+      6. Adaptive tonal / peak thresholds (fix6): on plain receiver noise the tonal and peak statistics are
+         maxima over many sub-bands and naturally sit near the old fixed +9 / +8 dB thresholds on some rigs
+         (Flex DAX on a dummy load read BUSY forever). Each statistic's noise distribution is learned over a
+         240 s window from hops whose in-band power is within 3 dB of the floor AND that show no localized
+         signal (the tonal or peak maximum staying in one place, see `_signal_evidence`), fitted robustly (see
+         `_StatBaseline`), and the threshold becomes `learned baseline + adapt_margin_db + sensitivity offset`,
+         clamped to [min, fixed default + max_rise_db]. The cap means a signal that clears the fixed default by
+         `max_rise_db` always trips BUSY, however the baseline was learned. Until `adapt_min_sec` (30 s) of quiet
+         hops spread over `adapt_spread_sec` (60 s) is learned, the fixed thresholds apply. A QSY of >= 100 Hz
+         or a mode change (`request_adaptive_reset`) drops the learned baselines and starts over.
     """
 
     def __init__(
@@ -229,8 +300,28 @@ class ChannelBusyDetector:
         stopband_db: float = 25.0,
         background_sec: float = 240.0,
         agc_settle_sec: float = 2.50,
+        threshold_offset_db: float = 0.0,
+        votes_needed: int = 5,
+        votes_window: int = 7,
+        adaptive: bool = True,
+        adapt_margin_db: float = 0.5,
+        adapt_min_sec: float = 30.0,
+        adapt_spread_sec: float = 60.0,
+        adapt_window_sec: float = 240.0,
+        tonal_k_spread: float = 2.6,
+        peak_k_spread: float = 4.3,
+        tonal_min_db: float = 6.0,
+        peak_min_db: float = 4.0,
+        max_rise_db: float = 3.0,
+        evidence_sec: float = 2.0,
+        evidence_share: float = 0.5,
+        evidence_below_base_db: float = 2.0,
+        evidence_holdoff_sec: float = 4.0,
     ) -> None:
         self.fs_audio = float(fs_audio)
+        self.votes_window = max(1, int(votes_window))
+        self.votes_needed = max(1, min(int(votes_needed), self.votes_window))
+        self.threshold_offset_db = float(threshold_offset_db)
         self.n_fft = int(n_fft)
         self.hop = max(256, self.n_fft // 2)
         self.hop_sec = self.hop / self.fs_audio
@@ -238,6 +329,23 @@ class ChannelBusyDetector:
         self.tonal_thresh_db = float(tonal_thresh_db)
         self.startup_tonal_thresh_db = float(startup_tonal_thresh_db)
         self.peak_thresh_db = float(peak_thresh_db)
+        if self.threshold_offset_db:
+            self.wideband_thresh_db += self.threshold_offset_db
+            self.tonal_thresh_db += self.threshold_offset_db
+            self.peak_thresh_db += self.threshold_offset_db
+            self.startup_tonal_thresh_db += self.threshold_offset_db
+        # Fixed (configured + offset) thresholds; used until the adaptive baselines have learned enough.
+        self.tonal_base_db = self.tonal_thresh_db
+        self.peak_base_db = self.peak_thresh_db
+        self.adaptive = bool(adaptive)
+        self.adapt_margin_db = float(adapt_margin_db)
+        self.tonal_min_db = float(tonal_min_db) + self.threshold_offset_db
+        self.peak_min_db = float(peak_min_db) + self.threshold_offset_db
+        # Cap: a learned threshold never sits more than `max_rise_db` above the fixed default, so anything
+        # that clears the fixed default by that much always trips BUSY, however the baseline was learned.
+        self.max_rise_db = max(0.0, float(max_rise_db))
+        self.tonal_max_db = self.tonal_base_db + self.max_rise_db
+        self.peak_max_db = self.peak_base_db + self.max_rise_db
         self.min_signal_db = float(min_signal_db)
         self.hang_sec = float(hang_sec)
         self.stopband_db = float(stopband_db)
@@ -246,6 +354,29 @@ class ChannelBusyDetector:
         self.max_floor_hops = max(64, int(round(floor_window_sec / self.hop_sec)))
         self.birdie_hops = max(20, int(round(birdie_adapt_sec / self.hop_sec)))
         self.agc_settle_sec = float(agc_settle_sec)
+        _adapt_min = max(16, int(round(adapt_min_sec / self.hop_sec)))
+        _adapt_len = max(_adapt_min, int(round(adapt_window_sec / self.hop_sec)))
+        self._tonal_stat = _StatBaseline(_adapt_len, _adapt_min, tonal_k_spread)
+        self._peak_stat = _StatBaseline(_adapt_len, _adapt_min, peak_k_spread)
+        self.adapt_ready = False
+        # Learning must be spread out in time: admitted hops must fall in this many distinct 5 s slots.
+        self.adapt_window_sec = float(adapt_window_sec)
+        self._adapt_slot_sec = 5.0
+        self.adapt_min_slots = max(1, int(math.ceil(float(adapt_spread_sec) / self._adapt_slot_sec)))
+        self._adapt_slots: dict[int, int] = {}
+        # Sub-band signal evidence: the tonal or peak maximum sitting in the same place (+-1 sub-band) for
+        # `evidence_share` of the last `evidence_sec`, above (fixed default - evidence_below_base_db).
+        # Noise maxima wander over ~30 sub-bands; CW, FT8, PSK, RTTY stay put. Hops with evidence, and
+        # `evidence_holdoff_sec` after it (CW gaps, FT8's 2.4 s pause), are never learned as noise.
+        self._evid_len = max(8, int(round(float(evidence_sec) / self.hop_sec)))
+        self.evidence_share = float(evidence_share)
+        self.evidence_below_base_db = float(evidence_below_base_db)
+        self.evidence_holdoff_sec = float(evidence_holdoff_sec)
+        self._evid_peak: list[int] = []  # sub-band index of the peak maximum when above the level, else -99
+        self._evid_tonal: list[int] = []
+        self._evid_until: float = -1e9
+        self.last_signal_evidence: bool = False
+        self._adaptive_reset_pending = False
 
         self._window = np.hanning(self.n_fft).astype(np.float64)
         self._win_norm = float(np.sum(self._window ** 2)) * float(self.n_fft)
@@ -284,7 +415,10 @@ class ChannelBusyDetector:
         self._last_busy_sec: float = -1e9
         self._busy: bool = False
         self.last_total_db: float = -120.0
+        self.last_branch: str = ""
+        self.last_branch_margins: dict[str, float] = {}
         self.last_tonal_db: float = 0.0
+        self.last_peak_db: float = 0.0
 
     @property
     def is_busy(self) -> bool:
@@ -334,6 +468,104 @@ class ChannelBusyDetector:
         self._shape_acc_n = 0
         self._shape_hist.clear()
         self._background_db.fill(0.0)
+        self._reset_adaptive_now()
+
+    def request_adaptive_reset(self) -> None:
+        """QSY / band / mode change: drop the learned tonal/peak baselines at the next hop (thread-safe).
+
+        The detector falls back to the fixed thresholds until it has relearned the new channel's noise.
+        """
+        self._adaptive_reset_pending = True
+
+    def _reset_adaptive_now(self) -> None:
+        self._adaptive_reset_pending = False
+        self._tonal_stat.reset()
+        self._peak_stat.reset()
+        self._adapt_slots.clear()
+        self._evid_peak.clear()
+        self._evid_tonal.clear()
+        self._evid_until = -1e9
+        self.last_signal_evidence = False
+        self.tonal_thresh_db = self.tonal_base_db
+        self.peak_thresh_db = self.peak_base_db
+        self.adapt_ready = False
+
+    def _signal_evidence(self, now_s: float, peak_idx: int, peak_db: float, tonal_idx: int, tonal_db: float) -> bool:
+        """True if this hop (or one in the last `evidence_holdoff_sec`) shows a signal localized in frequency."""
+        hits = []
+        for hist, idx, level, base in (
+            (self._evid_peak, peak_idx, peak_db, self.peak_base_db),
+            (self._evid_tonal, tonal_idx, tonal_db, self.tonal_base_db),
+        ):
+            hist.append(idx if level >= base - self.evidence_below_base_db else -99)
+            if len(hist) > self._evid_len:
+                hist.pop(0)
+            if len(hist) >= self._evid_len // 2 and idx >= 0 and level >= base - self.evidence_below_base_db:
+                same = sum(1 for h in hist if h >= 0 and abs(h - idx) <= 1)
+                hits.append(same >= self.evidence_share * len(hist))
+        if any(hits):
+            self._evid_until = now_s + self.evidence_holdoff_sec
+        self.last_signal_evidence = now_s < self._evid_until
+        return self.last_signal_evidence
+
+    @staticmethod
+    def _local_contrast_db(vals: np.ndarray, idx: int) -> float:
+        """vals[idx] minus the median of the usable sub-bands 2 and 3 away on either side."""
+        n = len(vals)
+        nb = [float(vals[i]) for i in (idx - 3, idx - 2, idx + 2, idx + 3) if 0 <= i < n and np.isfinite(vals[i])]
+        if not nb or not np.isfinite(vals[idx]):
+            return 0.0
+        return float(vals[idx]) - float(np.median(nb))
+
+    def _note_admitted(self, now_s: float) -> None:
+        slot = int(now_s // self._adapt_slot_sec)
+        self._adapt_slots[slot] = self._adapt_slots.get(slot, 0) + 1
+        oldest = int((now_s - self.adapt_window_sec) // self._adapt_slot_sec)
+        for k in [k for k in self._adapt_slots if k < oldest]:
+            del self._adapt_slots[k]
+
+    def _learning_spread_ok(self) -> bool:
+        # A slot counts if it holds at least 1 s of admitted hops.
+        need = max(1, int(round(1.0 / self.hop_sec)))
+        return sum(1 for n in self._adapt_slots.values() if n >= need) >= self.adapt_min_slots
+
+    def _update_adaptive_thresholds(self) -> None:
+        """Move the tonal / peak thresholds to the learned noise baselines (clamped), or back to fixed."""
+        if not self.adaptive:
+            return
+        tb = self._tonal_stat.recompute()
+        pb = self._peak_stat.recompute()
+        if tb is None or pb is None or not self._learning_spread_ok():
+            self.adapt_ready = False
+            self.tonal_thresh_db = self.tonal_base_db
+            self.peak_thresh_db = self.peak_base_db
+            return
+        self.adapt_ready = True
+        off = self.threshold_offset_db + self.adapt_margin_db
+        self.tonal_thresh_db = float(min(max(tb + off, self.tonal_min_db), self.tonal_max_db))
+        self.peak_thresh_db = float(min(max(pb + off, self.peak_min_db), self.peak_max_db))
+
+    def adaptive_levels(self) -> dict[str, Any]:
+        """Learned baselines behind the current tonal / peak thresholds (for logs)."""
+
+        def r(v: float | None) -> float | None:
+            return None if v is None else round(float(v), 1)
+
+        return {
+            "adaptive": bool(self.adaptive),
+            "adapt_ready": bool(self.adapt_ready),
+            "tonal_db": r(self.last_tonal_db),
+            "peak_stat_db": r(self.last_peak_db),
+            "tonal_learned_db": r(self._tonal_stat.baseline_db),
+            "tonal_noise_p50_db": r(self._tonal_stat.p50_db),
+            "peak_learned_db": r(self._peak_stat.baseline_db),
+            "peak_noise_p50_db": r(self._peak_stat.p50_db),
+            "tonal_base_db": r(self.tonal_base_db),
+            "peak_base_db": r(self.peak_base_db),
+            "learned_hops": int(min(self._tonal_stat.count, self._peak_stat.count)),
+            "learned_slots": int(len(self._adapt_slots)),
+            "signal_evidence": bool(self.last_signal_evidence),
+        }
 
     def push(self, chunk: np.ndarray) -> bool:
         """Feed 48 kHz mono float64 samples; returns current channel-busy state."""
@@ -391,6 +623,8 @@ class ChannelBusyDetector:
             self._background_db = np.maximum(0.0, np.percentile(self._shape_hist, 10.0, axis=0))
 
     def _process_frame(self, frame: np.ndarray, now_s: float) -> None:
+        if self._adaptive_reset_pending:
+            self._reset_adaptive_now()
         spec = np.fft.rfft(frame * self._window)
         pwr = (spec.real ** 2 + spec.imag ** 2) / max(self._win_norm, 1e-18)
         band_pwr = pwr[self._band_idxs]
@@ -403,7 +637,7 @@ class ChannelBusyDetector:
             self._agc_settle_until = max(self._agc_settle_until, now_s + 0.40)
             self._prev_raw_total_db = None
             self._votes.append(False)
-            if len(self._votes) > 7:
+            if len(self._votes) > self.votes_window:
                 self._votes.pop(0)
             if self._busy and (now_s - self._last_busy_sec) >= self.hang_sec:
                 self._busy = False
@@ -461,6 +695,7 @@ class ChannelBusyDetector:
             # (500 Hz filter has >=6 flat passband subbands so peak - 5th stays <5 dB; CW/FT8 jumps >10 dB!)
             sorted_sub = np.sort(sub_db)
             tonal_db = float(sorted_sub[-1] - sorted_sub[max(0, len(sorted_sub) - 5)])
+            peak_db = 0.0
             tonal_busy = tonal_db >= self.startup_tonal_thresh_db
             wide_busy = False
         else:
@@ -476,11 +711,26 @@ class ChannelBusyDetector:
             self._recent_pwr.append(sub_pwr)
             if len(self._recent_pwr) > 8:
                 self._recent_pwr.pop(0)
-            avg_db = 10.0 * np.log10(np.mean(self._recent_pwr, axis=0) + 1e-18)  # ~0.2 s mean, steadier than one frame
+            recent = np.asarray(self._recent_pwr)
+            if self.adaptive and len(recent) >= 4:
+                # Leave short impulses (QRN crashes) out of the 0.2 s mean: a frame 6 dB above the median of
+                # its neighbours would otherwise leave a lumpy residue the lower adaptive peak threshold can see.
+                # Steady signals (and keyed ones that are on most of the window) are unaffected; the tonal and
+                # wideband branches still see every frame.
+                tots = recent.sum(axis=1)
+                keep = tots <= 4.0 * float(np.median(tots))
+                if np.any(keep):
+                    recent = recent[keep]
+            avg_db = 10.0 * np.log10(np.mean(recent, axis=0) + 1e-18)  # ~0.2 s mean, steadier than one frame
             shape_db = avg_db - float(np.median(avg_db[non_birdie_active]))
-            peak_db = float(np.max((shape_db - self._background_db)[non_birdie_active]))
+            excess = np.where(non_birdie_active, shape_db - self._background_db, -np.inf)
+            peak_idx = int(np.argmax(excess))
+            peak_db = float(excess[peak_idx])
             self._update_background(shape_db)
-            tonal_db = float(np.max(rel_delta_sub))
+            nba_idx = np.flatnonzero(non_birdie_active)
+            tonal_pos = int(np.argmax(rel_delta_sub))
+            tonal_db = float(rel_delta_sub[tonal_pos])
+            tonal_idx = int(nba_idx[tonal_pos])
             tonal_busy = tonal_db >= self.tonal_thresh_db or peak_db >= self.peak_thresh_db
 
             # Wideband total power ONLY inside active non-birdie RX passband vs unbiased wideband 30th-pct floor
@@ -499,9 +749,53 @@ class ChannelBusyDetector:
             if eff_total_db >= (eff_floor_db + 8.0):
                 self._was_strong_until = max(self._was_strong_until, now_s + self.agc_settle_sec)
             agc_ducked = (now_s < self._was_strong_until) and (eff_total_db < (eff_floor_db + 1.0))
+            # Learn the noise distribution of the tonal / peak statistics from hops near the floor that show
+            # no localized signal. Level alone can't tell lumpy noise from a weak signal: a +12 dB CW/FT8
+            # signal in one sub-band lifts total power by only ~2 dB. Its maximum stays in one place, though,
+            # while noise maxima wander, so hops with that evidence are left out (see `_signal_evidence`).
+            # For the peak statistic use the contrast against sub-bands 2-3 away: a receiver tilt or filter
+            # edge is high at the same place every hop too, but its neighbours are nearly as high.
+            evidence = (
+                self._signal_evidence(now_s, peak_idx, self._local_contrast_db(excess, peak_idx), tonal_idx, tonal_db)
+                if self.adaptive
+                else False
+            )
+            if (
+                self.adaptive
+                and not evidence
+                and not wide_busy
+                and not agc_ducked
+                and now_s >= self._agc_settle_until
+                and eff_total_db < (eff_floor_db + 3.0)
+            ):
+                self._tonal_stat.add(tonal_db)
+                self._peak_stat.add(peak_db)
+                self._note_admitted(now_s)
+            if self.adaptive and (self._hop_count % 12 == 0 or not self.adapt_ready):
+                self._update_adaptive_thresholds()
 
         self.last_tonal_db = tonal_db
+        self.last_peak_db = peak_db
         frame_busy = bool(tonal_busy or wide_busy)
+        # Which branch says busy this hop, and by how many dB over its threshold (for logs).
+        branches: list[str] = []
+        margins: dict[str, float] = {}
+        if self._sub_floor_db is None:
+            if tonal_busy:
+                branches.append("startup_tonal")
+                margins["startup_tonal"] = tonal_db - self.startup_tonal_thresh_db
+        else:
+            if wide_busy:
+                branches.append("wideband")
+                margins["wideband"] = eff_total_db - (eff_floor_db + self.wideband_thresh_db)
+            if tonal_db >= self.tonal_thresh_db:
+                branches.append("tonal")
+                margins["tonal"] = tonal_db - self.tonal_thresh_db
+            if peak_db >= self.peak_thresh_db:
+                branches.append("peak")
+                margins["peak"] = peak_db - self.peak_thresh_db
+        self.last_branch = "+".join(branches)
+        self.last_branch_margins = {k: round(float(v), 1) for k, v in margins.items()}
 
         # 4. Update 35 s rolling per-subband floor history (skip post-TX/post-burst AGC ducking!)
         if self._sub_floor_db is None:
@@ -518,10 +812,10 @@ class ChannelBusyDetector:
 
         # 5. Multi-hop persistence (5-of-7 ≈ 107 ms rejects <=20 ms +35 dB QRN spikes at any phase) + hang timer
         self._votes.append(frame_busy)
-        if len(self._votes) > 7:
+        if len(self._votes) > self.votes_window:
             self._votes.pop(0)
 
-        if sum(self._votes) >= 5:
+        if sum(self._votes) >= self.votes_needed:
             self._last_busy_sec = now_s
             self._busy = True
         elif self._busy and (now_s - self._last_busy_sec) >= self.hang_sec:
@@ -551,6 +845,7 @@ class StreamingBurstDetector:
         carrier_hz: float = USB_CARRIER_HZ,
         max_cfo_hz: float = 250.0,
         scan_interval_sec: float = 0.25,
+        busy_sensitivity: dict[str, float] | None = None,
         check_narrow_every: int = 2,
         enable_wide: bool = True,
         enable_narrow: bool = True,
@@ -564,8 +859,16 @@ class StreamingBurstDetector:
         self.enable_wide = bool(enable_wide)
         self.enable_narrow = bool(enable_narrow)
         self._bench = BenchModem()
+        bs = busy_sensitivity or {}
         self.busy_detector: ChannelBusyDetector | None = (
-            ChannelBusyDetector(fs_audio=fs_audio) if enable_busy_detector else None
+            ChannelBusyDetector(
+                fs_audio=fs_audio,
+                threshold_offset_db=float(bs.get("offset_db", 0.0)),
+                votes_needed=int(bs.get("votes_needed", 5)),
+                votes_window=int(bs.get("votes_window", 7)),
+            )
+            if enable_busy_detector
+            else None
         )
 
         # Rolling buffer state (all indices relative to self._buf_start_abs)
@@ -808,6 +1111,7 @@ class MultiSlotBurstDetector:
         narrow_slots_hz: tuple[float, ...] | list[float] | None = None,
         enable_wide: bool = True,
         scan_interval_sec: float = 0.35,
+        busy_sensitivity: dict[str, float] | None = None,
     ) -> None:
         self.fs_audio = float(fs_audio)
         self.wide_carrier_hz = float(wide_carrier_hz)
@@ -817,7 +1121,13 @@ class MultiSlotBurstDetector:
         self._shared_buf = np.zeros(0, dtype=np.float64)
         self._shared_start_abs: int = 0
         self._samples_since_scan: int = 0
-        self.busy_detector = ChannelBusyDetector(fs_audio=fs_audio)
+        bs = busy_sensitivity or {}
+        self.busy_detector = ChannelBusyDetector(
+            fs_audio=fs_audio,
+            threshold_offset_db=float(bs.get("offset_db", 0.0)),
+            votes_needed=int(bs.get("votes_needed", 5)),
+            votes_window=int(bs.get("votes_window", 7)),
+        )
         self._detectors: list[StreamingBurstDetector] = []
         if not slots:
             # Classic single-carrier Wide + Narrow detector at 1500 Hz
@@ -1461,6 +1771,24 @@ def parse_rigctld_caps(lines: list[str]) -> tuple[int | None, str | None]:
 HAMLIB_DUMMY_MODELS = frozenset({1, 6})
 
 
+#: BUSY sensitivity presets. Normal = upstream defaults. Low raises the three detection
+#: thresholds and asks for more persistent hops, so slow band-noise swells and static
+#: crashes are less likely to hold TX. Offsets are dB added on top of the preset.
+BUSY_SENSITIVITY_PRESETS: dict[str, dict[str, float]] = {
+    "normal": {"offset_db": 0.0, "votes_needed": 5, "votes_window": 7},
+    "low": {"offset_db": 3.0, "votes_needed": 7, "votes_window": 9},
+}
+
+
+def busy_sensitivity_settings(preset: str, extra_offset_db: float = 0.0) -> dict[str, float]:
+    base = BUSY_SENSITIVITY_PRESETS.get((preset or "normal").strip().lower(), BUSY_SENSITIVITY_PRESETS["normal"])
+    return {
+        "offset_db": float(base["offset_db"]) + float(extra_offset_db),
+        "votes_needed": int(base["votes_needed"]),
+        "votes_window": int(base["votes_window"]),
+    }
+
+
 def busy_levels(backend: Any) -> dict[str, Any]:
     """Detector levels and thresholds behind the channel-busy decision, for logs and status."""
     det = getattr(getattr(backend, "_detector", None), "busy_detector", None)
@@ -2003,6 +2331,7 @@ class SoundDeviceBackend(BaseRigBackend):
         tx_timeout_sec: float = 15.0,
         narrow_slots_hz: tuple[float, ...] | list[float] | None = None,
         manual_freq_hz: float | None = None,
+        busy_sensitivity: dict[str, float] | None = None,
     ) -> None:
         try:
             import sounddevice as sd  # type: ignore[import-not-found]
@@ -2028,9 +2357,9 @@ class SoundDeviceBackend(BaseRigBackend):
         self._raw_rx_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=256)
         self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue(maxsize=32)
         self._detector: StreamingBurstDetector | MultiSlotBurstDetector = (
-            MultiSlotBurstDetector(fs_audio=AUDIO_FS_HZ, narrow_slots_hz=narrow_slots_hz)
+            MultiSlotBurstDetector(fs_audio=AUDIO_FS_HZ, narrow_slots_hz=narrow_slots_hz, busy_sensitivity=busy_sensitivity)
             if narrow_slots_hz
-            else StreamingBurstDetector(fs_audio=AUDIO_FS_HZ)
+            else StreamingBurstDetector(fs_audio=AUDIO_FS_HZ, busy_sensitivity=busy_sensitivity)
         )
         self._level_lock = threading.Lock()
         self._recent_peaks: list[float] = []
@@ -2296,6 +2625,7 @@ class PipeWireCivBackend(BaseRigBackend):
         tx_timeout_sec: float = 15.0,
         narrow_slots_hz: tuple[float, ...] | list[float] | None = None,
         manual_freq_hz: float | None = None,
+        busy_sensitivity: dict[str, float] | None = None,
     ) -> None:
         self.sink_name = sink_name
         self.source_name = source_name
@@ -2325,9 +2655,9 @@ class PipeWireCivBackend(BaseRigBackend):
         self._closed = False
         self._rx_q: queue.Queue[RxBurstPacket] = queue.Queue(maxsize=32)
         self._detector: StreamingBurstDetector | MultiSlotBurstDetector = (
-            MultiSlotBurstDetector(fs_audio=AUDIO_FS_HZ, narrow_slots_hz=narrow_slots_hz)
+            MultiSlotBurstDetector(fs_audio=AUDIO_FS_HZ, narrow_slots_hz=narrow_slots_hz, busy_sensitivity=busy_sensitivity)
             if narrow_slots_hz
-            else StreamingBurstDetector(fs_audio=AUDIO_FS_HZ)
+            else StreamingBurstDetector(fs_audio=AUDIO_FS_HZ, busy_sensitivity=busy_sensitivity)
         )
         self._level_lock = threading.Lock()
         self._recent_peaks: list[float] = []

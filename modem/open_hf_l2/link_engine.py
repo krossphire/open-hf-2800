@@ -173,6 +173,8 @@ ID_DROP_RETRY_SEC = 15.0
 # Longest a DISCONNECT may wait for a clear channel before the session is closed locally (applies even
 # when auto-expire is off, so a busy channel can't wedge the engine in DISCONNECTING).
 DISCONNECT_MAX_HOLD_SEC = 30.0
+# Dial moves of at least this much make the busy detector relearn its adaptive noise baselines.
+BUSY_RELEARN_QSY_HZ = 100.0
 # The TX policy checks one stream per burst, so streams with their own emission rules never share one (§ 97.305(c))
 _SOLO_STREAMS = frozenset({int(StreamID.VOICE), int(StreamID.IMAGE)})
 
@@ -295,6 +297,7 @@ class OpenHFLinkEngine:
         self._last_peer_rx_mono: float = 0.0
         self._busy_tx_wait_since: float = 0.0
         self._id_retry_after: float = 0.0
+        self._busy_ctx: tuple[float | None, bool] | None = None
         self._init_initial_gear: str = initial_gear
         self._init_min_gear: str = min_gear
         self._init_max_gear: str = max_gear
@@ -995,6 +998,32 @@ class OpenHFLinkEngine:
                 return None
         f = getattr(self.backend, "_manual_freq_hz", None)
         return float(f) if f else None
+
+    def _check_busy_context(self) -> None:
+        """QSY of >= 100 Hz (or a band change) or a wide/narrow change: the busy detector's learned noise
+        baselines belong to the old channel, so drop them and use the fixed thresholds until relearned."""
+        dial, narrow = self._dial_cached_hz(), bool(self.narrow_only)
+        prev = self._busy_ctx
+        if prev is None:
+            self._busy_ctx = (dial, narrow)
+            return
+        # Compare with the dial the baseline was learned on (not last tick's), so tuning in small steps
+        # still triggers once it adds up to 100 Hz. A CAT blip (dial unknown) keeps the anchor.
+        p_dial, p_narrow = prev
+        if p_dial is None and dial is not None:
+            p_dial = dial
+            self._busy_ctx = (dial, p_narrow)
+        moved = dial is not None and p_dial is not None and abs(dial - p_dial) >= BUSY_RELEARN_QSY_HZ
+        if moved or narrow != p_narrow:
+            self._busy_ctx = (dial if dial is not None else p_dial, narrow)
+            reset = getattr(self.backend, "reset_busy_baseline", None)
+            if callable(reset):
+                try:
+                    reset()
+                except Exception:
+                    pass
+            why = f"QSY {p_dial / 1e6:.4f} -> {dial / 1e6:.4f} MHz" if moved else "mode changed (wide/narrow)"  # type: ignore[operator]
+            self._trace(f"[BUSY] {why}: relearning the noise baseline (fixed thresholds until then)")
 
     def _tx_context(self) -> tuple[float | None, bool, bool]:
         return (self._dial_cached_hz(), bool(self.ignore_busy), bool(self.narrow_only))
@@ -2065,6 +2094,7 @@ class OpenHFLinkEngine:
                 time.sleep(0.05)
 
     def _run_tick(self) -> None:
+            self._check_busy_context()
             self._track_busy_hold(time.monotonic(), self.is_tx_held())
             self._service_tx_queue(time.monotonic(), self.is_tx_held())
             # 1. Process any incoming RF bursts first (half-duplex courtesy + fast SACK handling)

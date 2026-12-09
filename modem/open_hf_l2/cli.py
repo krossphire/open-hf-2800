@@ -220,6 +220,18 @@ def build_daemon_parser() -> argparse.ArgumentParser:
         "Listen first! Not allowed with --unattended",
     )
     p.add_argument(
+        "--busy-sensitivity",
+        choices=["normal", "low"],
+        default="normal",
+        help="BUSY detector sensitivity. normal = defaults; low = thresholds +3 dB and 7-of-9 hop persistence",
+    )
+    p.add_argument(
+        "--busy-threshold-offset-db",
+        type=float,
+        default=0.0,
+        help="Advanced: extra dB added to the BUSY wideband/tonal/peak thresholds on top of --busy-sensitivity",
+    )
+    p.add_argument(
         "--tx-expire-sec",
         "--busy-hold-timeout",
         dest="tx_expire_sec",
@@ -377,6 +389,15 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 if not managed_rigctld.start():
                     print("[ohf-daemon] rigctld is not answering yet; CAT will show as disconnected until it does.", flush=True)
 
+        from .rig_io import busy_sensitivity_settings
+
+        busy_sens = busy_sensitivity_settings(args.busy_sensitivity, args.busy_threshold_offset_db)
+        if args.busy_sensitivity != "normal" or args.busy_threshold_offset_db:
+            print(
+                f"[ohf-daemon] BUSY sensitivity {args.busy_sensitivity}: thresholds +{busy_sens['offset_db']:.1f} dB, "
+                f"{busy_sens['votes_needed']}-of-{busy_sens['votes_window']} hop persistence",
+                flush=True,
+            )
 
         backend: BaseRigBackend | None = None
         try:
@@ -399,6 +420,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                     tx_timeout_sec=args.tx_timeout,
                     narrow_slots_hz=narrow_slots,
                     manual_freq_hz=manual_freq,
+                    busy_sensitivity=busy_sens,
                 )
             else:
                 backend = SoundDeviceBackend(
@@ -411,6 +433,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                     tx_timeout_sec=args.tx_timeout,
                     narrow_slots_hz=narrow_slots,
                     manual_freq_hz=manual_freq,
+                    busy_sensitivity=busy_sens,
                 )
         except BaseException:
             if backend is not None:
