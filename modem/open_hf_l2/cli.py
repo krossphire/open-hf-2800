@@ -220,6 +220,14 @@ def build_daemon_parser() -> argparse.ArgumentParser:
         "Listen first! Not allowed with --unattended",
     )
     p.add_argument(
+        "--tx-expire-sec",
+        "--busy-hold-timeout",
+        dest="tx_expire_sec",
+        type=float,
+        default=0.0,
+        help="Auto-expire a transmission held by BUSY or TX Hold after this many seconds (default 0 = never expire)",
+    )
+    p.add_argument(
         "--narrow-slots",
         default="",
         help="Enable simultaneous multi-slot 500 Hz RX: 'default' (600,1150,1700,2250 Hz) or comma-separated Hz list",
@@ -468,6 +476,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 ack_timeout=args.ack_timeout,
                 tx_timeout=args.tx_timeout,
                 save_failed_wavs=args.save_failed_wavs,
+                tx_expire_sec=args.tx_expire_sec if args.tx_expire_sec > 0.0 else None,
             )
             if isinstance(backend, SoundDeviceBackend):
                 backend.on_audio_warning = lambda kind, info: logger.log_event(kind, **info)
@@ -511,6 +520,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             monitor_dgrams=args.monitor,
             ignore_busy=args.ignore_busy,
             auto_ack_anycast_dgrams=args.auto_ack_anycast,
+            tx_expire_sec=args.tx_expire_sec,
         )
         if args.ignore_busy:
             print("[ohf-daemon] --ignore-busy ACTIVE: the busy detector will not hold back TX. Listen before transmitting!", flush=True)

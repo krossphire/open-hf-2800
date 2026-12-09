@@ -72,6 +72,13 @@ pub fn seed_demo_state(st: &mut AppState) {
         cat_live: None,
         cat_rig_model: None,
         cat_rig_name: None,
+        tx_waiting_busy: false,
+        tx_waiting_desc: None,
+        tx_waiting_sec: None,
+        tx_hold: false,
+        tx_expire_sec: None,
+        tx_pending: Vec::new(),
+        tx_history: Vec::new(),
         rx_snr_db: Some(19.4),
         rx_evm_db: Some(-27.2),
         tx_check: TxCheckStatus {

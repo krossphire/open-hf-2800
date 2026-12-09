@@ -19,6 +19,7 @@ from typing import Any, Callable
 
 from open_hf_bench.framing import GEAR_ID_TO_IDX
 from .callsign import CallsignAddress
+from .rig_io import busy_levels, format_busy_levels
 from .file_transfer import AutoFileReceiver, FILE_STREAM_ID
 from .link_engine import OpenHFLinkEngine
 from .phy_bridge import HARQPhyModem
@@ -51,6 +52,8 @@ class L2ApiServer:
         self._status_thread: threading.Thread | None = None
         self._last_status_broadcast_mono: float = 0.0
         self._last_status_key: tuple[Any, ...] | None = None
+        self._last_busy: bool | None = None
+        self._last_busy_snapshot = time.monotonic()
         self.file_receiver: AutoFileReceiver | None = (
             AutoFileReceiver(Path(rx_dir), on_event=self._broadcast) if rx_dir else None
         )
@@ -93,6 +96,35 @@ class L2ApiServer:
         self._accept_thread.start()
         self._status_thread = threading.Thread(target=self._status_poll_loop, name="ohf-api-status", daemon=True)
         self._status_thread.start()
+
+    @staticmethod
+    def _pending_status_key(pending: list[dict[str, Any]]) -> tuple[Any, ...]:
+        """Change key for the Pending TX list: state, expiry countdown and whole seconds waited per item."""
+        return tuple(
+            (
+                i["kind"],
+                i["seq"],
+                i["state"],
+                None if i.get("expires_in_sec") is None else int(i["expires_in_sec"]),
+                int(i.get("held_sec") or 0.0) if i.get("state") == "waiting" else 0,
+            )
+            for i in pending
+        )
+
+    def _log_busy_snapshot(self, busy: bool, levels: dict[str, Any], reason: str) -> None:
+        logger = getattr(self.engine, "logger", None)
+        if logger is None:
+            return
+        try:
+            logger.log_event(
+                "busy_snapshot",
+                reason=reason,
+                channel_busy=bool(busy),
+                ignore_busy=bool(self.engine.ignore_busy),
+                **levels,
+            )
+        except Exception:
+            pass
 
     def stop(self) -> None:
         self._running = False
@@ -206,8 +238,15 @@ class L2ApiServer:
             status.get("beacon_enabled"),
             tx_chk.get("state"),
             tx_chk.get("reports"),
+            # fix2-fix6: CAT health, TX queue and BUSY-hold state. Whole seconds waited are included so the
+            # GUI's "TX waiting: channel busy for N s" keeps counting with no auto-expire (fix5 default).
             status.get("cat_live"),
             status.get("cat_rig_model"),
+            status.get("tx_waiting_busy"),
+            None if status.get("tx_waiting_sec") is None else int(status["tx_waiting_sec"]),
+            L2ApiServer._pending_status_key(status.get("tx_pending") or []),
+            status.get("tx_hold"),
+            tuple((h.get("seq"), h.get("state"), h.get("utc")) for h in (status.get("tx_history") or [])[-3:]),
         )
 
     def _broadcast_status(self, status: dict[str, Any] | None = None) -> None:
@@ -216,14 +255,34 @@ class L2ApiServer:
         self._last_status_broadcast_mono = time.monotonic()
         self._broadcast({"event": "LINK_STATUS", **st})
 
+    def _watch_busy(self, now: float) -> None:
+        """Trace and log BUSY changes (with detector levels and learned baselines), plus a 30 s snapshot."""
+        try:
+            backend = self.engine.backend
+            busy = bool(backend.is_channel_busy())
+        except Exception:
+            return
+        if self._last_busy is not None and busy != self._last_busy:
+            levels = busy_levels(backend)
+            self.engine._trace(f"[BUSY] Channel {'BUSY' if busy else 'clear'}{format_busy_levels(levels)}")
+            self._log_busy_snapshot(busy, levels, "busy_change")
+        self._last_busy = busy
+        if now - self._last_busy_snapshot >= 30.0:
+            self._last_busy_snapshot = now
+            self._log_busy_snapshot(busy, busy_levels(backend), "periodic")
+
     def _status_poll_loop(self) -> None:
         """Periodically refresh CAT dial frequency and dynamic status for connected GUI/CLI clients."""
         last_poll = 0.0
+        last_busy_poll = 0.0
         while self._running:
             time.sleep(0.25)
             if not self._running:
                 break
             now = time.monotonic()
+            if (now - last_busy_poll) >= 0.5:
+                last_busy_poll = now
+                self._watch_busy(now)
             if (now - last_poll) < 1.0:
                 continue
             with self._clients_lock:
@@ -355,11 +414,27 @@ class L2ApiServer:
                 enabled = bool(req.get("enabled", True))
                 self.engine.set_monitor_dgrams(enabled)
                 return {"ok": True, "cmd": cmd, "monitor_dgrams": enabled}
+            if cmd == "SET_TX_HOLD":
+                hold = self.engine.set_tx_hold(bool(req.get("enabled", True)))
+                # Synchronous, in order, through the one status path (no ad-hoc threads racing it).
+                self._broadcast_status()
+                return {"ok": True, "cmd": cmd, "tx_hold": hold}
+            if cmd == "TX_CANCEL":
+                seq = req.get("seq")
+                kind = req.get("kind")
+                n = self.engine.cancel_pending_tx(
+                    None if seq is None else int(seq),
+                    kind=str(kind) if kind is not None else None,
+                )
+                self._broadcast_status()
+                return {"ok": True, "cmd": cmd, "cancelled": n}
             if cmd == "SET_IGNORE_BUSY":
                 ok = self.engine.set_ignore_busy(bool(req.get("enabled", True)))
                 resp = {"ok": ok, "cmd": cmd, "ignore_busy": self.engine.ignore_busy}
                 if not ok:
                     resp["error"] = "Busy override is not available in --unattended mode"
+                # Push the new state to every client so GUI checkboxes reflect what the daemon did.
+                self._broadcast_status()
                 return resp
             if cmd == "GET_HEARD":
                 max_age = float(req["max_age_sec"]) if req.get("max_age_sec") is not None else None
@@ -432,6 +507,10 @@ class L2ApiServer:
             if cmd == "PTT_TEST":
                 if self.engine.unattended:
                     return {"ok": False, "cmd": cmd, "error": "PTT_TEST is disabled in --unattended mode"}
+                if self.engine.tx_hold:
+                    return {"ok": False, "cmd": cmd, "error": "PTT_TEST is blocked while TX Hold is enabled"}
+                if self.engine.backend.is_tx_active():
+                    return {"ok": False, "cmd": cmd, "error": "Transmitter is already active"}
                 dur_ms = max(100, min(1000, int(req.get("duration_ms", 500))))
                 ok = self.engine.backend.test_ptt(dur_ms)
                 resp_ptt: dict[str, Any] = {"ok": ok, "cmd": cmd, "duration_ms": dur_ms}
@@ -443,7 +522,14 @@ class L2ApiServer:
                     return {"ok": False, "cmd": cmd, "error": "CALIBRATE_TX is disabled in --unattended mode"}
                 mode = str(req.get("mode", "burst_g4")).lower()
                 if mode == "stop":
+                    abort_fn = getattr(self.engine.backend, "abort_tx", None)
+                    if callable(abort_fn):
+                        abort_fn()
                     return {"ok": True, "cmd": cmd, "mode": "stop"}
+                if self.engine.tx_hold:
+                    return {"ok": False, "cmd": cmd, "error": "CALIBRATE_TX is blocked while TX Hold is enabled"}
+                if self.engine.backend.is_tx_active():
+                    return {"ok": False, "cmd": cmd, "error": "Transmitter is already active"}
                 cal_gear = "N1" if self.engine.narrow_only else "G4"
                 dec = evaluate_tx_policy(
                     unattended=False,

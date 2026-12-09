@@ -27,6 +27,7 @@ pub enum ClientError {
 }
 
 pub struct OhfConnection {
+    cmd_lock: Mutex<()>,
     writer: Mutex<BufWriter<TcpStream>>,
     resp_rx: Mutex<mpsc::Receiver<ControlResp>>,
     closed: Arc<AtomicBool>,
@@ -166,6 +167,7 @@ impl OhfConnection {
         }
 
         Ok(Self {
+            cmd_lock: Mutex::new(()),
             writer: Mutex::new(BufWriter::new(api_stream)),
             resp_rx: Mutex::new(resp_rx),
             closed,
@@ -177,15 +179,32 @@ impl OhfConnection {
             return Err(ClientError::Disconnected);
         }
         let mut line = serde_json::to_string(cmd)?;
+        let expected_cmd = serde_json::from_str::<serde_json::Value>(&line)
+            .ok()
+            .and_then(|v| v.get("cmd").and_then(|c| c.as_str()).map(str::to_owned));
         line.push('\n');
+        let _cmd_guard = self.cmd_lock.lock().map_err(|_| ClientError::Disconnected)?;
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(ClientError::Disconnected);
+        }
+        let rx = self.resp_rx.lock().map_err(|_| ClientError::Disconnected)?;
+        // Drain any late response left behind by an earlier timed-out command.
+        while rx.try_recv().is_ok() {}
         {
             let mut w = self.writer.lock().map_err(|_| ClientError::Disconnected)?;
             w.write_all(line.as_bytes())?;
             w.flush()?;
         }
-        let rx = self.resp_rx.lock().map_err(|_| ClientError::Disconnected)?;
-        rx.recv_timeout(Duration::from_secs(4))
-            .map_err(|_| ClientError::Timeout)
+        // A slow reply to an earlier, timed-out command can still arrive while we wait. Skip replies
+        // whose `cmd` names a different command; replies without `cmd` can't be told apart and are taken.
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let resp = rx.recv_timeout(left).map_err(|_| ClientError::Timeout)?;
+            if response_matches(expected_cmd.as_deref(), &resp) {
+                return Ok(resp);
+            }
+        }
     }
 
     pub fn close(&self) {
@@ -199,5 +218,97 @@ impl OhfConnection {
 impl Drop for OhfConnection {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+fn response_matches(expected_cmd: Option<&str>, resp: &ControlResp) -> bool {
+    match (expected_cmd, resp.cmd.as_deref()) {
+        (Some(want), Some(got)) => want.eq_ignore_ascii_case(got),
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn concurrent_send_cmd_never_swaps_responses() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let srv = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = BufWriter::new(stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let seq = v.get("seq").and_then(|s| s.as_u64()).unwrap_or(0);
+                // Small jitter to encourage interleaving if caller fails to serialize.
+                thread::sleep(Duration::from_millis((seq % 5) + 1));
+                let resp = serde_json::json!({ "ok": true, "cmd": "DGRAM_TX", "seq": seq });
+                writeln!(writer, "{resp}").unwrap();
+                writer.flush().unwrap();
+                line.clear();
+            }
+        });
+
+        let conn = Arc::new(
+            OhfConnection::connect(
+                "127.0.0.1",
+                port,
+                0,
+                30,
+                Arc::new(|_| {}),
+                Arc::new(|_| {}),
+                Arc::new(|_| {}),
+            )
+            .unwrap(),
+        );
+
+        let mut handles = Vec::new();
+        for i in 1u16..=8 {
+            let c = Arc::clone(&conn);
+            handles.push(thread::spawn(move || {
+                for round in 0u16..4 {
+                    let expected = i * 100 + round;
+                    let cmd = ControlCmd::DgramTx {
+                        dst: "CQ".into(),
+                        data_b64: "aGVsbG8=".into(),
+                        gear: None,
+                        stream_id: 0,
+                        seq: Some(expected),
+                        rv: 0,
+                        ack_req: false,
+                        carrier_hz: None,
+                        backoff_ms: 0.0,
+                    };
+                    let resp = c.send_cmd(&cmd).unwrap();
+                    let got = resp.extra.get("seq").and_then(|v| v.as_u64()).unwrap() as u16;
+                    assert_eq!(got, expected);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        conn.close();
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn stale_reply_for_other_command_is_skipped() {
+        let mk = |cmd: Option<&str>| ControlResp {
+            ok: true,
+            cmd: cmd.map(str::to_owned),
+            error: None,
+            extra: Default::default(),
+        };
+        assert!(!response_matches(Some("DGRAM_TX"), &mk(Some("SET_TX_HOLD"))));
+        assert!(response_matches(Some("DGRAM_TX"), &mk(Some("DGRAM_TX"))));
+        assert!(response_matches(Some("DGRAM_TX"), &mk(None)));
+        assert!(response_matches(None, &mk(Some("X"))));
     }
 }

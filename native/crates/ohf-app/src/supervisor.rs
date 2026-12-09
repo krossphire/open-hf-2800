@@ -406,6 +406,10 @@ fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) -> Vec<Stri
         args.push("--audio-out".into());
         args.push(cfg.audio_out.trim().into());
     }
+    if let Some(secs) = cfg.effective_tx_expire_sec() {
+        args.push("--tx-expire-sec".into());
+        args.push(format!("{secs:.1}"));
+    }
     if !cfg.grid.trim().is_empty() {
         args.push("--grid".into());
         args.push(cfg.grid.trim().into());

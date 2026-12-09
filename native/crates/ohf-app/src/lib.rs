@@ -25,8 +25,9 @@ pub use qsl::{
     DEFAULT_QSL_TEMPLATE, DEFAULT_TEMPLATE_FILENAME,
 };
 pub use state::{
-    pack_file_stream_payload, AppController, AppState, AutoCqStatus, ChatMessage, ConnectionState,
-    FileTransferItem, HeardEntry, QsoFeedItem, TransferDir,
+    dgram_state_from_link_status, pack_file_stream_payload, AppController, AppState, AutoCqStatus,
+    ChatMessage, ChatTxStatus, ConnectionState, FileTransferItem, HeardEntry, QsoFeedItem,
+    TransferDir,
 };
 pub use updater::{
     detect_install_kind, InstallKind, ReleaseInfo, UpdateCheckOutcome, UpdateState,
@@ -257,6 +258,13 @@ winlink_enabled = true
             cat_live: Some(true),
             cat_rig_model: Some(2036),
             cat_rig_name: Some("SmartSDR".into()),
+            tx_waiting_busy: false,
+            tx_waiting_desc: None,
+            tx_waiting_sec: None,
+            tx_hold: false,
+            tx_expire_sec: None,
+            tx_pending: vec![],
+            tx_history: vec![],
             rx_snr_db: Some(12.5),
             rx_evm_db: Some(-18.0),
             tx_check: TxCheckStatus {
@@ -326,5 +334,205 @@ winlink_enabled = true
             bins: vec![dbfs_to_u8(-90.0); 308],
         }));
         assert!(st.waterfall.tx_peak_dbfs <= -119.0);
+    }
+
+    #[test]
+    fn dgram_and_stream_tx_badges_latch_and_ignore_non_dgram_or_restart_seq() {
+        use ohf_proto::{LinkStatus, ServerEvent, TxCheckStatus, TxHistoryItem, TxQueueItem};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        fn blank_status() -> LinkStatus {
+            LinkStatus {
+                callsign: "K5PO".into(),
+                state: "IDLE".into(),
+                peer: None,
+                session_id: 0,
+                last_disconnect_reason: None,
+                tx_gear: "G2".into(),
+                tx_bps: 700,
+                narrow_only: false,
+                narrow_locked: false,
+                unattended: false,
+                regulatory_blocks: 0,
+                channel_busy: false,
+                ignore_busy: false,
+                session_carrier_hz: 1500.0,
+                narrow_slots_hz: vec![],
+                monitor_dgrams: false,
+                dial_freq_hz: Some(14_115_000.0),
+                cat_live: Some(true),
+                cat_rig_model: Some(2036),
+                cat_rig_name: Some("SmartSDR".into()),
+                tx_waiting_busy: false,
+                tx_waiting_desc: None,
+                tx_waiting_sec: None,
+                tx_hold: false,
+                tx_expire_sec: None,
+                tx_pending: vec![],
+                tx_history: vec![],
+                rx_snr_db: None,
+                rx_evm_db: None,
+                tx_check: TxCheckStatus {
+                    state: "waiting".into(),
+                    reports: 0,
+                    best_evm_db: None,
+                    best_peer: None,
+                    best_gear: None,
+                    best_utc: None,
+                    hint: None,
+                },
+                rx_cfo_hz: 0.0,
+                hum_freq_hz: 0.0,
+                delay_spread_ms: 0.0,
+                doppler_coherence: 0.0,
+                tx_queue_bytes: 0,
+                pending_dgrams: 0,
+                pending_beacons: 0,
+                heard_count: 0,
+                in_flight_seq: None,
+                in_flight_rv: None,
+                frames_tx: 0,
+                frames_rx: 0,
+                harq_repairs_tx: 0,
+                harq_repairs_rx: 0,
+                bytes_tx_app: 0,
+                bytes_rx_app: 0,
+                bytes_tx_wire: 0,
+                stream_tx_acked: BTreeMap::new(),
+                stream_tx_queued: BTreeMap::new(),
+                stream_tx_unacked: BTreeMap::new(),
+                capabilities: vec![],
+                peer_capabilities: vec![],
+                beacon_enabled: false,
+                beacon_grid: String::new(),
+                beacon_interval_sec: 0.0,
+                id_count: 0,
+                id_due_in_sec: 540.0,
+            }
+        }
+
+        let ctrl = Arc::new(AppController::new(ClientConfig::default(), Arc::new(|| {})));
+
+        // 1. send_chat while offline or IDLE must NOT append a fake unbadged message.
+        ctrl.send_chat("ghost line");
+        assert!(ctrl.state.lock().unwrap().chat.is_empty());
+
+        let mut st = AppState::new(ClientConfig::default(), None);
+        st.conn_state = ConnectionState::Connected {
+            host: "127.0.0.1".into(),
+            api_port: 7350,
+            telemetry_port: 0,
+            managed: false,
+        };
+        let epoch = st.conn_epoch;
+        let msg_id = st.push_chat_with_status(
+            "K5PO -> CQ",
+            "CQ POTA",
+            true,
+            false,
+            Some(ChatTxStatus::Dgram {
+                epoch,
+                seq: 1,
+                state: "queued".into(),
+                reason: String::new(),
+                expires_in_sec: None,
+            }),
+        );
+
+        // 2. BEACON seq=1 marked "sent" must NOT mark DGRAM seq=1 as "sent"!
+        let mut ls = blank_status();
+        ls.tx_pending.push(TxQueueItem {
+            kind: "DGRAM/RAW_CQ".into(),
+            seq: 1,
+            gear: "G2".into(),
+            bytes: 7,
+            state: "waiting".into(),
+            reason: "channel busy".into(),
+            held_sec: 4.0,
+            expires_in_sec: Some(26.0),
+        });
+        ls.tx_history.push(TxHistoryItem {
+            utc: "12:00:00Z".into(),
+            state: "sent".into(),
+            kind: "BEACON".into(),
+            seq: 1,
+            gear: "G0".into(),
+            bytes: 0,
+            held_sec: 0.0,
+            dur_sec: Some(0.9),
+            reason: String::new(),
+        });
+        st.apply_event(ServerEvent::LinkStatus(Box::new(ls.clone())));
+        let badge = st.chat_by_id(msg_id).unwrap().tx_badge(st.link_status.as_ref()).unwrap();
+        assert_eq!(badge.0, "waiting");
+        assert_eq!(badge.2, Some(26.0));
+
+        // 3. Active burst ("sending") shows "sending", never "sent", until completed.
+        ls.tx_pending[0].state = "sending".into();
+        ls.tx_pending[0].reason.clear();
+        ls.tx_pending[0].expires_in_sec = None;
+        st.apply_event(ServerEvent::LinkStatus(Box::new(ls.clone())));
+        let badge = st.chat_by_id(msg_id).unwrap().tx_badge(st.link_status.as_ref()).unwrap();
+        assert_eq!(badge.0, "sending");
+
+        // 4. Once "sent", terminal state latches across tx_history eviction AND daemon restarts!
+        ls.tx_pending.clear();
+        ls.tx_history.push(TxHistoryItem {
+            utc: "12:00:05Z".into(),
+            state: "sent".into(),
+            kind: "DGRAM/RAW_CQ".into(),
+            seq: 1,
+            gear: "G2".into(),
+            bytes: 7,
+            held_sec: 4.0,
+            dur_sec: Some(3.8),
+            reason: String::new(),
+        });
+        st.apply_event(ServerEvent::LinkStatus(Box::new(ls.clone())));
+        // Evict all history entries (simulating >50 later TX items) + reuse seq=1 as "waiting":
+        ls.tx_history.clear();
+        st.apply_event(ServerEvent::LinkStatus(Box::new(ls.clone())));
+        let badge = st.chat_by_id(msg_id).unwrap().tx_badge(st.link_status.as_ref()).unwrap();
+        assert_eq!(badge.0, "sent");
+
+        // 5. Stream #1 message tracks stream_tx_acked["1"] and cancels on disconnect before ACK.
+        let s_epoch = st.conn_epoch;
+        let sm1 = st.push_chat_with_status(
+            "K5PO",
+            "hello",
+            true,
+            false,
+            Some(ChatTxStatus::Stream {
+                epoch: s_epoch,
+                end_offset: 6,
+                state: "queued".into(),
+                reason: String::new(),
+            }),
+        );
+        let sm2 = st.push_chat_with_status(
+            "K5PO",
+            "world",
+            true,
+            false,
+            Some(ChatTxStatus::Stream {
+                epoch: s_epoch,
+                end_offset: 12,
+                state: "queued".into(),
+                reason: String::new(),
+            }),
+        );
+        ls.state = "CONNECTED".into();
+        ls.peer = Some("NT7S".into());
+        ls.stream_tx_acked.insert("1".into(), 6);
+        ls.stream_tx_unacked.insert("1".into(), 6);
+        st.apply_event(ServerEvent::LinkStatus(Box::new(ls.clone())));
+        assert_eq!(st.chat_by_id(sm1).unwrap().tx_badge(st.link_status.as_ref()).unwrap().0, "sent");
+        assert_eq!(st.chat_by_id(sm2).unwrap().tx_badge(st.link_status.as_ref()).unwrap().0, "queued");
+
+        // Disconnect before sm2 is ACKed -> sm2 becomes "canceled", sm1 stays "sent", tx_pending cleared.
+        st.on_modem_disconnected("modem stopped", false);
+        assert_eq!(st.chat_by_id(sm1).unwrap().tx_badge(st.link_status.as_ref()).unwrap().0, "sent");
+        assert_eq!(st.chat_by_id(sm2).unwrap().tx_badge(st.link_status.as_ref()).unwrap().0, "canceled");
     }
 }

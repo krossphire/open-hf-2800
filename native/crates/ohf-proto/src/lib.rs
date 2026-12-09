@@ -147,6 +147,15 @@ mod tests {
         };
         let cal_js = serde_json::to_string(&cal).unwrap();
         assert_eq!(serde_json::from_str::<ControlCmd>(&cal_js).unwrap(), cal);
+
+        let cancel_bcn = ControlCmd::TxCancel {
+            seq: Some(3),
+            kind: Some("BEACON".into()),
+        };
+        let cancel_js = serde_json::to_string(&cancel_bcn).unwrap();
+        assert!(cancel_js.contains(r#""cmd":"TX_CANCEL""#));
+        assert!(cancel_js.contains(r#""kind":"BEACON""#));
+        assert_eq!(serde_json::from_str::<ControlCmd>(&cancel_js).unwrap(), cancel_bcn);
     }
 
     #[test]

@@ -191,6 +191,52 @@ If you launch with a named rig profile (`ohf-gui.exe --profile rig2`), it uses `
 
 ---
 
+## 6a. Pending TX, TX Hold, and BUSY Sensitivity
+
+**Pending TX / Sent TX.** Chat & Files and Rapid QSO both show a *Pending TX* queue and a *Sent TX* log under the
+conversation. Every outgoing datagram or beacon carries its own status, with the time of each change:
+
+| Status | Meaning |
+|---|---|
+| ⏳ Queued | Accepted by the modem, waiting for its turn (channel clear). |
+| ⏸ Waiting | Held by channel BUSY or by TX Hold. With an auto-expire set it shows a countdown; otherwise it reads "Waiting for clear channel (no expiry)" with the time waited so far. |
+| 📡 Sending | The radio is keyed and this item is on the air. |
+| ✔ Sent | Transmission finished. Nothing is shown as sent before it went out. |
+| ⌛ Expired | Dropped because it stayed held longer than your Auto-expire setting. Only happens if you set one. |
+| ✖ Canceled | You canceled it (row **Cancel** or **Cancel All**), stopped the modem, or changed frequency, mode or the BUSY override while it was held. |
+| ⚠ Failed | The modem tried to send it and the transmit path returned an error. |
+
+Sent chat messages carry the same flag inline, e.g. `[⏸ Waiting (channel busy)]`.
+
+- **Auto-expire pending TX (seconds)** (Setup, default blank = never expire; `tx_expire_sec` in `client.toml`).
+  By default a waiting message keeps waiting while the channel is BUSY (or TX Hold is on) and goes out once the
+  channel clears, even minutes later. That suits long transmissions. If you would rather have stale messages
+  dropped, type a number of seconds (for example `120`). A message held that long is dropped with the notice
+  "TX canceled: channel stayed busy 120 s", and the Pending TX list shows a countdown. Blank or `0` means never
+  expire; text and negative numbers are rejected. The setting applies after **Save & Start / Restart Modem**, and the
+  session log (`tx_item`, `tx_busy_hold` and `startup` events) records the value in use (`expire_sec` is `null` for
+  never). Because nothing times out by default, use **Cancel**, **Cancel All** or **TX Hold** to get rid of a message
+  you no longer want sent.
+- With or without an auto-expire, a held item is also canceled if the dial moves 100 Hz or more, the wide/narrow mode changes, or you turn the
+  BUSY override from ON to OFF while it waits.
+- **Stop Modem** clears the queue. A restart starts with an empty queue.
+
+**TX Hold (top bar).** "TX Hold" is the operator pause for all transmissions.
+- While it is ON, the top bar shows the **TX HOLD** pill, nothing keys, and queued items stay pending. Any auto-expire
+  countdown keeps running.
+- Switching it ON during a transmission stops the burst and drops PTT right away.
+- Switching it OFF lets pending items transmit, as long as they have not expired (if you set an auto-expire) and the channel is clear.
+- Every TX Hold change is written to the session log (`tx_hold`), along with per-item status changes (`tx_item`).
+
+**BUSY Sensitivity** (Setup).
+- **Normal** (default) uses the upstream thresholds.
+- **Low** raises the BUSY wideband/tonal/peak thresholds by 3 dB and requires 7 of 9 hops. In synthetic tests this
+  stopped slow band-noise swells of about ±4 to ±6 dB from holding TX, and a CW tone 6 dB over the floor still read
+  busy. Slow swells of about ±8 dB can still trip it.
+- **Extra offset (dB)** is an advanced setting added on top of the preset.
+- The session log records which detector branch tripped (wideband, tonal or peak) and by how much, in the
+  `tx_busy_hold` and `busy_snapshot` events.
+
 ## 7. Uninstall
 
 - **Installed via Setup `.exe`:** Open **Windows Settings → Apps → Installed apps**, search for **open-hf-2800**, and click **Uninstall** (or use **Start Menu → open-hf-2800 → Uninstall open-hf-2800**).
