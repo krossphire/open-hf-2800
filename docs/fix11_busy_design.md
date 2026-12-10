@@ -57,8 +57,8 @@ the real detector code (fix10 = 9ef256a, fix11 = branch head) replayed hop by ho
 ## Before / after (one table, all datasets)
 | Dataset (real DAX audio unless marked) | Metric | fix10 | fix11 |
 |---|---|---|---|
-| 40 m quiet A (06:58–07:06) | false BUSY | 0.67% | 0.67% |
-| 40 m quiet B (07:11–07:20) | false BUSY | 0.29% | 0.29% |
+| 40 m quiet A (05:58–06:06 CT) | false BUSY | 0.67% | 0.67% |
+| 40 m quiet B (06:11–06:20 CT) | false BUSY | 0.29% | 0.29% |
 | 40 m CW activity | false BUSY / detect | 40.2% / 95.7% | **5.8%** / 93.4% |
 | 40 m neighbour FT8 | false BUSY / detect | 13.1% / 97.5% | **7.8%** / 96.5% |
 | 40 m + injected FT8 +6 dB | detect (onset) | 54.1% (1.97 s) | **56.1%** (1.87 s) |
