@@ -332,3 +332,15 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def test_80m_band_preset_is_3581_below_winlink_acds() -> None:
+    """fix11: 80 m calling dial is 3.581 MHz (docs/08 section 6), not 3.585 MHz (Winlink ACDS 3.585-3.600)."""
+    from open_hf_l2.rig_io import BAND_CALLING_FREQS_HZ
+    from open_hf_l2.regulatory import ACDS_WIDE_HF_SEGMENTS_HZ
+
+    assert BAND_CALLING_FREQS_HZ["80m"] == 3_581_000.0
+    assert parse_freq_input_hz("80m") == 3_581_000.0
+    lo, hi = next(seg for seg in ACDS_WIDE_HF_SEGMENTS_HZ if seg[0] == 3_585_000.0)
+    # The signal occupies about dial+0.25 to dial+2.75 kHz; keep all of it below the ACDS segment.
+    assert BAND_CALLING_FREQS_HZ["80m"] + 2_750.0 < lo

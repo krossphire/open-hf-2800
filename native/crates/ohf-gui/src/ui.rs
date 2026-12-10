@@ -84,6 +84,19 @@ pub struct OhfGuiApp {
     stats_window_frames: u64,
 }
 
+/// fix11: does the Setup "Auto-expire pending TX" value differ from what the running daemon reports?
+/// `running` is `None` when there is no status yet; then nothing is flagged.
+fn expire_setting_differs(shown: Option<f32>, running: Option<Option<f32>>) -> bool {
+    match running {
+        None => false,
+        Some(run) => match (shown, run) {
+            (None, None) => false,
+            (Some(a), Some(b)) => (a - b).abs() > 0.05,
+            _ => true,
+        },
+    }
+}
+
 impl OhfGuiApp {
     pub fn new(ctrl: Arc<AppController>, capture_dir: Option<PathBuf>) -> Self {
         let is_capture = capture_dir.is_some();
@@ -360,7 +373,7 @@ impl OhfGuiApp {
                         }
                     }
 
-                    for (lbl, mhz) in [("40m", 7.088), ("30m N", 10.133), ("20m", 14.115), ("10m", 28.110)] {
+                    for &(lbl, mhz) in &QSY_BAND_BUTTONS {
                         let tip = if cat_live {
                             format!("QSY via CAT to {mhz:.3} MHz ({lbl})")
                         } else {
@@ -1570,6 +1583,8 @@ impl OhfGuiApp {
             self.cal_started_at = None;
         }
         let mut live_gain_update: Option<(f32, bool)> = None;
+        let mut live_busy_update = false;
+        let mut live_expire_update: Option<Option<f32>> = None;
 
         if first_run {
             egui::Frame::group(ui.style())
@@ -1589,6 +1604,23 @@ impl OhfGuiApp {
         egui::ScrollArea::vertical().id_salt("setup_scroll").show(ui, |ui| {
             let mut refresh_clicked = false;
             let mut st = self.ctrl.state.lock().unwrap();
+            // fix11: what the running daemon reports it uses (None = not connected, or a daemon older than fix11).
+            let running_busy: Option<(String, f32)> = if is_connected {
+                st.link_status.as_ref().and_then(|ls| {
+                    ls.busy_sensitivity
+                        .as_ref()
+                        .map(|p| (p.to_ascii_lowercase(), ls.busy_threshold_offset_db.unwrap_or(0.0) as f32))
+                })
+            } else {
+                None
+            };
+            let running_tx_expire: Option<Option<f32>> = if is_connected {
+                st.link_status.as_ref().map(|ls| ls.tx_expire_sec.map(|v| v as f32))
+            } else {
+                None
+            };
+            // fix11 review: only claim "doesn't report" once a status frame has arrived.
+            let have_link_status = is_connected && st.link_status.is_some();
             let cfg = &mut st.config;
 
             // STEP 1: Station Identity & Daemon Mode
@@ -1682,8 +1714,9 @@ impl OhfGuiApp {
                     ui.label("BUSY Sensitivity:");
                     ui.horizontal(|ui| {
                         let low = cfg.busy_sensitivity.eq_ignore_ascii_case("low");
-                        if ui.selectable_label(!low, "Normal").clicked() {
+                        if ui.selectable_label(!low, "Normal").clicked() && low {
                             cfg.busy_sensitivity = "normal".into();
+                            live_busy_update = true;
                         }
                         if ui
                             .selectable_label(low, "Low")
@@ -1692,12 +1725,37 @@ impl OhfGuiApp {
                                  so band-noise swells are less likely to hold TX. Real signals still read busy.",
                             )
                             .clicked()
+                            && !low
                         {
                             cfg.busy_sensitivity = "low".into();
+                            live_busy_update = true;
                         }
                         ui.label("Extra offset (dB):");
-                        ui.add(egui::DragValue::new(&mut cfg.busy_threshold_offset_db).speed(0.5).range(-6.0..=12.0))
+                        let offset_resp = ui
+                            .add(egui::DragValue::new(&mut cfg.busy_threshold_offset_db).speed(0.5).range(-6.0..=12.0))
                             .on_hover_text("Advanced: added to the preset's thresholds.");
+                        // Apply when the drag ends or the typed value is committed (Enter / leaving the field),
+                        // not on every keystroke (fix11 review).
+                        if offset_resp.drag_stopped() || offset_resp.lost_focus() {
+                            live_busy_update = true;
+                        }
+                        if let Some((run_preset, run_extra)) = &running_busy {
+                            let shown = cfg.busy_sensitivity.trim().to_ascii_lowercase();
+                            if shown != *run_preset || (cfg.busy_threshold_offset_db - run_extra).abs() > 0.05 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Running modem: {} ({:+.1} dB). Not applied yet; applies when you release the control.",
+                                        run_preset, run_extra
+                                    ))
+                                    .color(Color32::from_rgb(245, 200, 100)),
+                                );
+                            }
+                        } else if have_link_status {
+                            ui.label(
+                                RichText::new("This modem doesn't report its BUSY settings; changes apply on restart.")
+                                    .color(Color32::from_rgb(245, 200, 100)),
+                            );
+                        }
                     });
                     ui.end_row();
 
@@ -1715,6 +1773,25 @@ impl OhfGuiApp {
                                     self.tx_expire_err = None;
                                 }
                                 Err(e) => self.tx_expire_err = Some(e),
+                            }
+                        }
+                        if (resp.lost_focus() || resp.drag_stopped())
+                            && self.tx_expire_err.is_none()
+                            && expire_setting_differs(cfg.effective_tx_expire_sec(), running_tx_expire)
+                            && is_connected
+                        {
+                            live_expire_update = Some(cfg.tx_expire_sec);
+                        }
+                        if let Some(running) = running_tx_expire {
+                            if self.tx_expire_err.is_none() && expire_setting_differs(cfg.effective_tx_expire_sec(), Some(running)) {
+                                let shown = match running {
+                                    Some(v) => format!("{v:.0} s"),
+                                    None => "never".to_string(),
+                                };
+                                ui.label(
+                                    RichText::new(format!("Running modem: {shown}. Not applied yet; press Enter or leave the field."))
+                                        .color(Color32::from_rgb(245, 200, 100)),
+                                );
                             }
                         }
                         if let Some(err) = &self.tx_expire_err {
@@ -1968,9 +2045,17 @@ impl OhfGuiApp {
                 });
             });
 
+            let busy_fields = (cfg.busy_sensitivity.clone(), cfg.busy_threshold_offset_db);
             drop(st);
             if let Some((g, force)) = live_gain_update.take() {
                 self.push_live_tx_gain(g, is_connected, force);
+            }
+            // fix11: BUSY sensitivity / offset and pending-TX auto-expire go to the running daemon right away.
+            if live_busy_update {
+                self.ctrl.set_busy_settings_live(busy_fields.0, busy_fields.1);
+            }
+            if let Some(expire) = live_expire_update {
+                self.ctrl.set_tx_expire_live(expire);
             }
             if refresh_clicked {
                 self.ctrl.refresh_devices();
@@ -3638,12 +3723,33 @@ mod cat_ui_tests {
         assert_eq!(parse_qsy_input_hz("14115000Hz"), Some(14_115_000.0));
         assert_eq!(parse_qsy_input_hz("20m"), Some(14_115_000.0));
         assert_eq!(parse_qsy_input_hz("40M"), Some(7_088_000.0));
+        assert_eq!(parse_qsy_input_hz("80m"), Some(3_581_000.0));
         assert_eq!(parse_qsy_input_hz(""), None);
         assert_eq!(parse_qsy_input_hz("abc"), None);
         assert_eq!(parse_qsy_input_hz("-7.088"), None);
         assert_eq!(parse_qsy_input_hz("2000 MHz"), None);
     }
+
+    #[test]
+    fn qsy_bar_has_80m_button_at_3581_matching_typed_preset() {
+        let b80 = QSY_BAND_BUTTONS.iter().find(|(lbl, _)| *lbl == "80m");
+        assert_eq!(b80.map(|(_, mhz)| *mhz), Some(3.581));
+        // Button and typed band name agree.
+        assert_eq!(parse_qsy_input_hz("80m"), b80.map(|(_, mhz)| mhz * 1e6));
+        // 3.585-3.600 MHz is the 80 m Winlink ACDS segment; the calling dial must be below it.
+        assert!(b80.unwrap().1 < 3.585);
+    }
 }
+
+/// fix11: band buttons in the QSY bar (label, dial MHz). Dials follow docs/08 section 6; 80 m is 3.581 MHz
+/// (it was missing from the bar, and the typed "80m" preset used 3.585 MHz, inside the Winlink ACDS segment).
+const QSY_BAND_BUTTONS: [(&str, f64); 5] = [
+    ("80m", 3.581),
+    ("40m", 7.088),
+    ("30m N", 10.133),
+    ("20m", 14.115),
+    ("10m", 28.110),
+];
 
 /// Parse an operator QSY input string (MHz, kHz, Hz, or band preset) into Hz.
 fn parse_qsy_input_hz(raw: &str) -> Option<f64> {
@@ -3658,7 +3764,7 @@ fn parse_qsy_input_hz(raw: &str) -> Option<f64> {
     }
     let band_hz = match clean.as_str() {
         "160m" => Some(1_842_000.0),
-        "80m" => Some(3_585_000.0),
+        "80m" => Some(3_581_000.0), // fix11: docs/08 section 6 (was 3.585, inside the Winlink ACDS segment)
         "40m" => Some(7_088_000.0),
         "30m" => Some(10_133_000.0),
         "20m" => Some(14_115_000.0),

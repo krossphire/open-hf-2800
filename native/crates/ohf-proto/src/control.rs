@@ -94,6 +94,17 @@ pub enum ControlCmd {
     SetTxHold {
         enabled: bool,
     },
+    /// fix11: change BUSY sensitivity / extra offset on the running daemon (Setup applies these live).
+    SetBusySettings {
+        sensitivity: String,
+        #[serde(default)]
+        extra_offset_db: f32,
+    },
+    /// fix11: change the pending-TX auto-expire on the running daemon (`None` = never).
+    SetTxExpire {
+        #[serde(default)]
+        tx_expire_sec: Option<f32>,
+    },
     TxCancel {
         #[serde(skip_serializing_if = "Option::is_none")]
         seq: Option<u16>,
@@ -339,6 +350,12 @@ pub struct LinkStatus {
     /// Auto-expire for a transmission held by BUSY / TX Hold, in seconds. `None` = never expires (the default).
     #[serde(default)]
     pub tx_expire_sec: Option<f64>,
+    /// fix11: BUSY sensitivity preset the running daemon uses ("normal" / "low"). `None` = daemon older than fix11.
+    #[serde(default)]
+    pub busy_sensitivity: Option<String>,
+    /// fix11: extra BUSY threshold offset (dB) the running daemon uses, on top of the preset.
+    #[serde(default)]
+    pub busy_threshold_offset_db: Option<f64>,
     /// Queued / waiting transmissions.
     #[serde(default)]
     pub tx_pending: Vec<TxQueueItem>,

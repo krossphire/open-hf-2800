@@ -272,7 +272,14 @@ class L2ApiServer:
         self._last_busy = busy
         if now - self._last_busy_snapshot >= 30.0:
             self._last_busy_snapshot = now
-            self._log_busy_snapshot(busy, busy_levels(backend), "periodic")
+            levels = busy_levels(backend)
+            det = getattr(getattr(backend, "_detector", None), "busy_detector", None)
+            take = getattr(det, "take_period_stats", None)
+            if callable(take):
+                # fix11: unbiased share of time BUSY, flips and hot hops per branch over the last ~30 s
+                # (busy_change snapshots alone over-sample the busy side).
+                levels["period"] = take()
+            self._log_busy_snapshot(busy, levels, "periodic")
 
     def _status_poll_loop(self) -> None:
         """Periodically refresh CAT dial frequency and dynamic status for connected GUI/CLI clients."""
@@ -441,6 +448,19 @@ class L2ApiServer:
                 )
                 self._broadcast_status()
                 return {"ok": True, "cmd": cmd, "cancelled": n}
+            if cmd == "SET_BUSY_SETTINGS":
+                ok, cur, err = self.engine.set_busy_settings(
+                    req.get("sensitivity"), req.get("extra_offset_db"), source="api"
+                )
+                resp = {"ok": ok, "cmd": cmd, **cur}
+                if err:
+                    resp["error"] = err
+                self._broadcast_status()
+                return resp
+            if cmd == "SET_TX_EXPIRE":
+                applied = self.engine.set_tx_expire(req.get("tx_expire_sec"), source="api")
+                self._broadcast_status()
+                return {"ok": True, "cmd": cmd, "tx_expire_sec": applied}
             if cmd == "SET_IGNORE_BUSY":
                 ok = self.engine.set_ignore_busy(bool(req.get("enabled", True)))
                 resp = {"ok": ok, "cmd": cmd, "ignore_busy": self.engine.ignore_busy}

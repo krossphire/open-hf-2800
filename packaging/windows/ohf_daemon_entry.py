@@ -18,6 +18,12 @@ def main() -> int:
             except Exception:
                 pass
 
+    if len(sys.argv) > 1 and sys.argv[1] == "--busy-replay":
+        # fix11 test aid: offline WAV replay through the BUSY detector (receive only, no radio access).
+        from open_hf_l2.busy_replay import main as busy_replay_main
+
+        return busy_replay_main(sys.argv[2:])
+
     from open_hf_l2.cli import cli_daemon
 
     return cli_daemon()

@@ -965,6 +965,8 @@ mod tests {
         tx_waiting_sec: None,
         tx_hold: false,
         tx_expire_sec: None,
+        busy_sensitivity: None,
+        busy_threshold_offset_db: None,
         tx_pending: Vec::new(),
         tx_history: Vec::new(),
             rx_snr_db: Some(18.4),
