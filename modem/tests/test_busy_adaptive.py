@@ -223,7 +223,11 @@ def test_weak_tone_ft8_and_ofdm_6_to_10_db_read_busy_within_persistence_window()
     for kind in ("tone", "ft8", "ofdm"):
         for snr in (6.0, 8.0, 10.0):
             first, share = _detect(noise, kind, snr, rng)
-            assert first is not None and first <= 0.5, f"{kind} +{snr} dB: first BUSY after {first} s"
+            # fix11: the learned tonal/peak thresholds may no longer drop below the fixed 9/8 dB defaults (Andrew's
+            # lower guardrail), so +6 dB signals on a clean white floor are now caught by the slow-contrast
+            # branch, which needs up to ~1 s; +8 and +10 dB keep the 0.5 s bound.
+            limit = 1.0 if snr < 8.0 else 0.5
+            assert first is not None and first <= limit, f"{kind} +{snr} dB: first BUSY after {first} s"
             assert share >= 0.9, f"{kind} +{snr} dB: BUSY only {share:.0%} of the transmission"
 
 

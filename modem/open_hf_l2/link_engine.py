@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import inspect
+import math
 import random
 import threading
 import time
@@ -215,6 +217,24 @@ ID_DROP_RETRY_SEC = 15.0
 DISCONNECT_MAX_HOLD_SEC = 30.0
 # Dial moves of at least this much make the busy detector relearn its adaptive noise baselines.
 BUSY_RELEARN_QSY_HZ = 100.0
+
+
+_BUSY_BAND_EDGES_HZ: tuple[tuple[str, float, float], ...] = (
+    ("160m", 1_800_000.0, 2_000_000.0), ("80m", 3_500_000.0, 4_000_000.0), ("60m", 5_330_000.0, 5_410_000.0),
+    ("40m", 7_000_000.0, 7_300_000.0), ("30m", 10_100_000.0, 10_150_000.0), ("20m", 14_000_000.0, 14_350_000.0),
+    ("17m", 18_068_000.0, 18_168_000.0), ("15m", 21_000_000.0, 21_450_000.0), ("12m", 24_890_000.0, 24_990_000.0),
+    ("10m", 28_000_000.0, 29_700_000.0),
+)
+
+
+def _busy_band_key(dial_hz: float | None, narrow: bool) -> str | None:
+    """Amateur band name (+ '|narrow') for per-band busy noise memory; None if the dial is unknown."""
+    if dial_hz is None:
+        return None
+    for name, lo, hi in _BUSY_BAND_EDGES_HZ:
+        if lo <= dial_hz <= hi:
+            return f"{name}|narrow" if narrow else name
+    return None
 # The TX policy checks one stream per burst, so streams with their own emission rules never share one (§ 97.305(c))
 _SOLO_STREAMS = frozenset({int(StreamID.VOICE), int(StreamID.IMAGE)})
 
@@ -384,6 +404,10 @@ class OpenHFLinkEngine:
         # Operator TX Hold (pause the TX queue) and optional held-TX auto-expiry (0 = never expire, the default).
         self.tx_hold = False
         self.tx_expire_sec = self._normalize_tx_expire(tx_expire_sec)
+        # fix11: BUSY sensitivity preset / extra offset in use (updated live by SET_BUSY_SETTINGS).
+        self._busy_settings_lock = threading.Lock()
+        self.busy_sensitivity = "normal"
+        self.busy_threshold_offset_db = 0.0
         self._tx_history: list[dict[str, Any]] = []
         self._tx_event_seq: int = 0
         self._active_tx_item: dict[str, Any] | None = None
@@ -906,6 +930,90 @@ class OpenHFLinkEngine:
         if changed and self.on_status_update is not None:
             self.on_status_update(self.get_status())
 
+    def busy_settings(self) -> dict[str, Any]:
+        """fix11: BUSY sensitivity preset / extra offset the daemon is running with (for status and the GUI)."""
+        with self._busy_settings_lock:
+            return {
+                "busy_sensitivity": self.busy_sensitivity,
+                "busy_threshold_offset_db": round(float(self.busy_threshold_offset_db), 2),
+            }
+
+    def set_busy_settings(
+        self, sensitivity: Any = None, extra_offset_db: Any = None, source: str = "api"
+    ) -> tuple[bool, dict[str, Any], str | None]:
+        """fix11: change BUSY sensitivity / extra offset live. Returns (ok, current settings, error).
+
+        A field left out keeps its current value. The detector applies the change at its next hop and keeps its
+        adaptive learning (see `ChannelBusyDetector.request_sensitivity`).
+        """
+        from .rig_io import BUSY_SENSITIVITY_PRESETS, busy_sensitivity_settings
+
+        with self._busy_settings_lock:
+            preset = self.busy_sensitivity if sensitivity is None else str(sensitivity).strip().lower()
+            if preset not in BUSY_SENSITIVITY_PRESETS:
+                cur = {"busy_sensitivity": self.busy_sensitivity, "busy_threshold_offset_db": self.busy_threshold_offset_db}
+                return False, cur, f"unknown BUSY sensitivity {preset!r} (use normal or low)"
+            extra = self.busy_threshold_offset_db
+            if extra_offset_db is not None:
+                try:
+                    extra = float(extra_offset_db)
+                except (TypeError, ValueError):
+                    extra = float("nan")
+                if not math.isfinite(extra):
+                    cur = {"busy_sensitivity": self.busy_sensitivity, "busy_threshold_offset_db": self.busy_threshold_offset_db}
+                    return False, cur, "extra_offset_db must be a finite number"
+                extra = max(-6.0, min(12.0, extra))  # the Setup slider range
+            old = {"busy_sensitivity": self.busy_sensitivity, "busy_threshold_offset_db": round(float(self.busy_threshold_offset_db), 2)}
+            self.busy_sensitivity = preset
+            self.busy_threshold_offset_db = extra
+            new = {"busy_sensitivity": preset, "busy_threshold_offset_db": round(float(extra), 2)}
+            settings = busy_sensitivity_settings(preset, extra)
+            det = getattr(getattr(self.backend, "_detector", None), "busy_detector", None)
+            applied = det is not None and hasattr(det, "request_sensitivity")
+            if applied:
+                # inside the lock (fix11 review): concurrent calls reach the detector in the order they
+                # updated the engine, so the reported settings always match the detector's.
+                det.request_sensitivity(
+                    float(settings["offset_db"]), int(settings["votes_needed"]), int(settings["votes_window"])
+                )
+        changed = old != new
+        if changed:
+            self._trace(
+                f"[BUSY] Sensitivity {old['busy_sensitivity']} {old['busy_threshold_offset_db']:+.1f} dB -> "
+                f"{preset} {extra:+.1f} dB (thresholds {float(settings['offset_db']):+.1f} dB, "
+                f"{int(settings['votes_needed'])}-of-{int(settings['votes_window'])} hops)"
+            )
+        if self.logger is not None:
+            try:
+                self.logger.log_event(
+                    "busy_settings_changed",
+                    source=source,
+                    old=old,
+                    new=new,
+                    changed=changed,
+                    applied_to_detector=applied,
+                    offset_db=round(float(settings["offset_db"]), 2),
+                    votes=f"{int(settings['votes_needed'])}-of-{int(settings['votes_window'])}",
+                )
+            except Exception:
+                pass
+        return True, new, None
+
+    def set_tx_expire(self, seconds: Any, source: str = "api") -> float | None:
+        """fix11: change the pending-TX auto-expire live (None / 0 = never). Returns the effective setting."""
+        old = self._expire_setting()
+        with self._lock:
+            self.tx_expire_sec = self._normalize_tx_expire(0.0 if seconds is None else seconds)
+        new = self._expire_setting()
+        if old != new:
+            self._trace(f"[TX] Auto-expire pending TX: {old if old is not None else 'never'} -> {new if new is not None else 'never'}")
+        if self.logger is not None:
+            try:
+                self.logger.log_event("tx_expire_changed", source=source, old=old, new=new, changed=old != new)
+            except Exception:
+                pass
+        return new
+
     def set_ignore_busy(self, enabled: bool) -> bool:
         """Let the operator transmit although the busy detector reports activity (e.g. heavy local noise).
 
@@ -1051,6 +1159,11 @@ class OpenHFLinkEngine:
         prev = self._busy_ctx
         if prev is None:
             self._busy_ctx = (dial, narrow)
+            det = getattr(getattr(self.backend, "_detector", None), "busy_detector", None)
+            key = _busy_band_key(dial, narrow)
+            if key is not None and det is not None and hasattr(det, "request_band_context"):
+                # fix11: remember which band the initial learning belongs to (no reset here).
+                det.request_band_context(key, initial=True)
             return
         # Compare with the dial the baseline was learned on (not last tick's), so tuning in small steps
         # still triggers once it adds up to 100 Hz. A CAT blip (dial unknown) keeps the anchor.
@@ -1058,17 +1171,41 @@ class OpenHFLinkEngine:
         if p_dial is None and dial is not None:
             p_dial = dial
             self._busy_ctx = (dial, p_narrow)
+            # fix11 (review): CAT reported no dial on the first tick; record the starting band now.
+            det = getattr(getattr(self.backend, "_detector", None), "busy_detector", None)
+            key = _busy_band_key(dial, p_narrow)
+            if key is not None and det is not None and hasattr(det, "request_band_context"):
+                det.request_band_context(key, initial=True)
         moved = dial is not None and p_dial is not None and abs(dial - p_dial) >= BUSY_RELEARN_QSY_HZ
         if moved or narrow != p_narrow:
-            self._busy_ctx = (dial if dial is not None else p_dial, narrow)
+            new_dial = dial if dial is not None else p_dial
+            self._busy_ctx = (new_dial, narrow)
             reset = getattr(self.backend, "reset_busy_baseline", None)
             if callable(reset):
                 try:
-                    reset()
+                    # fix11: pass the band so the detector can park / restore per-band learned noise models.
+                    if "band" in inspect.signature(reset).parameters:
+                        reset(band=_busy_band_key(new_dial, narrow))
+                    else:
+                        reset()
                 except Exception:
                     pass
             why = f"QSY {p_dial / 1e6:.4f} -> {dial / 1e6:.4f} MHz" if moved else "mode changed (wide/narrow)"  # type: ignore[operator]
-            self._trace(f"[BUSY] {why}: relearning the noise baseline (fixed thresholds until then)")
+            self._trace(f"[BUSY] {why}: relearning the noise baseline (or restoring this band's)")
+            if self.logger is not None:
+                # fix11: logged for every dial change the engine sees, whatever made it (GUI QSY, CAT poll after
+                # an external rigctl F / radio knob), so sweeps and band changes show up in the session log.
+                try:
+                    self.logger.log_event(
+                        "dial_changed",
+                        old_freq_hz=None if p_dial is None else round(float(p_dial), 1),
+                        new_freq_hz=None if new_dial is None else round(float(new_dial), 1),
+                        old_band=_busy_band_key(p_dial, p_narrow),
+                        new_band=_busy_band_key(new_dial, narrow),
+                        reason="qsy" if moved else "mode",
+                    )
+                except Exception:
+                    pass
 
     def _tx_context(self) -> tuple[float | None, bool, bool]:
         return (self._dial_cached_hz(), bool(self.ignore_busy), bool(self.narrow_only))
@@ -1709,6 +1846,7 @@ class OpenHFLinkEngine:
                 "regulatory_blocks": self.regulatory_blocks,
                 "channel_busy": self.backend.is_channel_busy(),
                 "ignore_busy": self.ignore_busy,
+                **self.busy_settings(),
                 "session_carrier_hz": round(self.session_carrier_hz, 1),
                 "narrow_slots_hz": self.backend.get_narrow_slots_hz(),
                 "monitor_dgrams": self.monitor_dgrams,

@@ -22,6 +22,7 @@ from dataclasses import dataclass
 import atexit
 import collections
 import math
+import warnings
 import os
 from pathlib import Path
 import queue
@@ -70,6 +71,11 @@ from open_hf_bench.sync import (  # noqa: E402
 DEFAULT_NARROW_SLOTS_HZ: tuple[float, ...] = (600.0, 1150.0, 1700.0, 2250.0)
 
 
+#: fix11: reset_busy_baseline() default ("band not given") and the key used off the amateur bands.
+_BAND_UNCHANGED = object()
+UNKNOWN_BAND = "?"
+
+
 @dataclass
 class RxBurstPacket:
     """One captured burst delivered by a RigBackend to the L2 receiver."""
@@ -85,7 +91,7 @@ class RxBurstPacket:
 
 BAND_CALLING_FREQS_HZ: dict[str, float] = {
     "160m": 1_842_000.0,
-    "80m": 3_585_000.0,
+    "80m": 3_581_000.0,  # fix11: docs/08 section 6 (was 3.585, inside the Winlink ACDS segment)
     "40m": 7_088_000.0,
     "30m": 10_133_000.0,
     "20m": 14_115_000.0,
@@ -259,9 +265,17 @@ class BaseRigBackend:
         """Modem (re)start: lift the stop latch set by `stop_tx()` so an in-process restart can transmit."""
         self._tx_stopped = False
 
-    def reset_busy_baseline(self) -> None:
-        """QSY / band / mode change: make the channel-busy detector relearn its adaptive baselines."""
+    def reset_busy_baseline(self, band: str | None | object = _BAND_UNCHANGED) -> None:
+        """QSY / band / mode change: make the channel-busy detector relearn its adaptive baselines.
+
+        fix11: ``band`` names the band the dial is now on; the detector parks the old band's learned noise
+        model and restores the new band's if it has one. ``band=None`` means "not on a known amateur band"
+        (no memory is used there); leaving it out keeps the current band.
+        """
         det = getattr(getattr(self, "_detector", None), "busy_detector", None)
+        rb = getattr(det, "request_band_context", None)
+        if band is not _BAND_UNCHANGED and callable(rb):
+            rb(UNKNOWN_BAND if band is None else str(band))
         req = getattr(det, "request_adaptive_reset", None)
         if callable(req):
             req()
@@ -448,6 +462,21 @@ class ChannelBusyDetector:
          on a hop at least `strong_margin_db` over a threshold, and releases `hang_sec` (1.5 s) after the last
          hot vote, so isolated noise maxima do not toggle it and short gaps inside a real transmission do not
          open a TX window.
+      9. fix11 self-optimising noise model, for any band / time of day / gain:
+         - Guardrails both ways: a learned tonal/peak threshold never drops below the fixed default (not
+           trigger-happy on a clean floor) and never floats above the fix10 ceiling; a modest steady signal
+           (+6-8 dB) under a high learned threshold is caught by the slow branch below.
+         - Hold on lapse: once learned, a busy channel that starves the spread test (back-to-back FT8) keeps
+           the learned thresholds instead of falling back to the fixed ones; only a QSY / mode reset clears them.
+         - Per-band memory: a QSY parks the band's learned noise statistics and a QSY back restores them.
+         - Slow per-frequency contrast (`slow_*`): ~0.3 s average per ~16 Hz bin minus the higher one-sided
+           neighbour median, with its own threshold learned from noise-only hops (median + 7 MAD, clamped to
+           5..14 dB), crash-frozen averaging, bins standing out > 90% of `background_sec` treated as background
+           (spurs), and a 0.1 s confirmation so it releases promptly.
+         - Impulsive static (`static_crest_db`, 80 m at night): when the 5 ms block-energy crest over the last
+           0.5 s is >= 8 dB (receiver noise / FT8 / OFDM ~4-5 dB), the wideband branch, and the tonal/peak branch
+           on hops where the whole passband is up, do not vote. Signal evidence and the slow branch still do.
+         All statistics are power ratios, so decisions do not depend on absolute level (preamp, DAX gain).
     """
 
     def __init__(
@@ -458,6 +487,15 @@ class ChannelBusyDetector:
         f_hi_hz: float = 2700.0,
         subband_bins: int = 3,
         wideband_thresh_db: float = 6.0,
+        # fix11 slow per-frequency contrast branch (weak steady signals that never lift one-hop maxima).
+        slow_contrast: bool = True,
+        slow_avg_sec: float = 0.3,
+        slow_min_db: float = 5.0,
+        slow_max_db: float = 14.0,
+        slow_k_mad: float = 7.0,
+        slow_dwell_sec: float = 0.1,
+        slow_confirm_db: float = 3.0,
+        static_crest_db: float = 8.0,
         tonal_thresh_db: float = 9.0,
         startup_tonal_thresh_db: float = 10.5,
         peak_thresh_db: float = 8.0,
@@ -487,6 +525,7 @@ class ChannelBusyDetector:
         evidence_holdoff_sec: float = 4.0,
         adapt_tail_pct: float = 99.0,
         adapt_tail_margin_db: float = 1.5,
+        hold_learned_on_lapse: bool = True,
         max_over_median_db: float = 8.0,
         evidence_trip: bool = True,
         assert_dwell_sec: float = 0.17,
@@ -521,6 +560,7 @@ class ChannelBusyDetector:
         self.max_rise_db = max(0.0, float(max_rise_db))
         self.max_over_median_db = max(0.0, float(max_over_median_db))
         self.adapt_tail_margin_db = float(adapt_tail_margin_db)
+        self.hold_learned_on_lapse = bool(hold_learned_on_lapse)
         self.evidence_trip = bool(evidence_trip)
         self.assert_dwell_sec = max(0.0, float(assert_dwell_sec))
         self.strong_margin_db = float(strong_margin_db)
@@ -563,6 +603,14 @@ class ChannelBusyDetector:
         self.last_signal_evidence: bool = False
         self.last_evidence_hit: bool = False  # this hop only (no holdoff), for the evidence trip
         self._adaptive_reset_pending = False
+        self._band_memory: dict[str, dict] = {}
+        self._band_key: str | None = None
+        self._pending_band: str | None = None
+        self._initial_band: str | None = None
+        self.band_restored = False
+        self._pending_sensitivity: tuple[float, int, int] | None = None
+        self._adapt_ever_ready = False
+        self.adapt_held = False
 
         self._window = np.hanning(self.n_fft).astype(np.float64)
         self._win_norm = float(np.sum(self._window ** 2)) * float(self.n_fft)
@@ -597,6 +645,38 @@ class ChannelBusyDetector:
         self._background_db = np.zeros(self._n_subbands, dtype=np.float64)
         self._birdie = np.zeros(self._n_subbands, dtype=bool)
         self._recent_pwr: list[np.ndarray] = []
+        self.slow_contrast = bool(slow_contrast)
+        self.slow_avg_sec = float(slow_avg_sec)
+        self.slow_min_db = float(slow_min_db)
+        self.slow_max_db = float(slow_max_db)
+        self.slow_dwell_sec = float(slow_dwell_sec)
+        self.slow_confirm_db = float(slow_confirm_db)
+        self.static_crest_db = float(static_crest_db)
+        self._blk_hist: list[float] = []
+        self.last_crest_db = 0.0
+        self.last_static = False
+        self._slow_ema: np.ndarray | None = None
+        self._slow_prev_frame: np.ndarray | None = None
+        self._slow_nb: np.ndarray | None = None
+        self._slow_nb_len = 0
+        self._slow_bins = np.zeros(0, dtype=int)
+        self._slow_tot_hist: list[float] = []
+        self._slow_after_impulse = False
+        self._slow_bin_sub: np.ndarray | None = None
+        self._slow_short: list[np.ndarray] = []
+        self.slow_confirm_contrast_db = 0.0
+        self._slow_win = np.hanning(self.n_fft + self.hop).astype(np.float64)
+        self._slow_hops = 0
+        self._slow_stat = _StatBaseline(maxlen=_adapt_len, min_samples=_adapt_min, k_spread=2.0, tail_pct=99.0)
+        self.slow_contrast_db = 0.0
+        self.slow_thresh_db = self.slow_min_db
+        self.slow_k_mad = float(slow_k_mad)
+        self._slow_med: float | None = None
+        self._slow_mad = 0.5
+        self._slow_bg_ema: np.ndarray | None = None
+        self._slow_bg_sec = float(background_sec)
+        self._slow_run = 0.0
+        self.last_slow_busy = False
         self._votes: list[bool] = []
         self._last_busy_sec: float = -1e9
         self._busy: bool = False
@@ -605,6 +685,24 @@ class ChannelBusyDetector:
         self.last_branch_margins: dict[str, float] = {}
         self.last_tonal_db: float = 0.0
         self.last_peak_db: float = 0.0
+        self.last_inputs: dict[str, Any] = {}
+        self.last_assert_inputs: dict[str, Any] = {}
+        self.last_release_inputs: dict[str, Any] = {}
+        self._last_hot_inputs: dict[str, Any] = {}
+        self._period: dict[str, Any] = self._new_period()
+        self._period_lock = threading.Lock()
+        self.band_memory_max_age_sec = 2 * 3600.0
+        self.impulsive_hang_sec = 0.4
+        self.wide_impulse_crest_db = 6.0
+        self._last_nonimp_hot_sec = -1e9
+        self._busy_since_sec = 0.0
+        self.last_sustained = False
+        self.static_sustain_sec = 0.05
+        self.static_sustain_db = 6.0
+        self.static_sustain_frac = 1.0
+        self.static_broadband_frac = 0.85
+        self._last_wide_busy = False
+        self._last_tonal_busy = False
 
     @property
     def is_busy(self) -> bool:
@@ -658,6 +756,50 @@ class ChannelBusyDetector:
         self._background_db.fill(0.0)
         self._reset_adaptive_now()
 
+    def request_sensitivity(self, offset_db: float, votes_needed: int, votes_window: int) -> None:
+        """fix11: change the sensitivity offset / hop vote on the running detector at the next hop (thread-safe).
+
+        The adaptive learning is KEPT. The learned tonal/peak noise statistics (percentiles of the noise-only
+        hops) do not depend on the offset; the offset only shifts the thresholds computed from them, and the
+        fixed bases, minima, ceilings, evidence floor and the wideband threshold all move by the same delta.
+        So the new thresholds are exactly what a detector started with this preset would use once it had learned
+        the same noise, without the ~30-60 s fallback to the fixed thresholds a relearn would cause.
+        """
+        offset_db = float(offset_db)
+        if not math.isfinite(offset_db):
+            offset_db = 0.0
+        window = max(1, int(votes_window))
+        self._pending_sensitivity = (offset_db, max(1, min(int(votes_needed), window)), window)
+
+    def _apply_sensitivity_now(self) -> None:
+        pending, self._pending_sensitivity = self._pending_sensitivity, None
+        if pending is None:
+            return
+        offset_db, votes_needed, votes_window = pending
+        delta = offset_db - self.threshold_offset_db
+        self.threshold_offset_db = offset_db
+        self.votes_needed = votes_needed
+        self.votes_window = votes_window
+        while len(self._votes) > self.votes_window:
+            self._votes.pop(0)
+        if delta == 0.0:
+            return
+        self.wideband_thresh_db += delta
+        self.startup_tonal_thresh_db += delta
+        self.tonal_base_db += delta
+        self.peak_base_db += delta
+        self.tonal_min_db += delta
+        self.peak_min_db += delta
+        self.tonal_max_db += delta
+        self.peak_max_db += delta
+        if self.adaptive and self.adapt_ready:
+            # Refit from the kept noise statistics, with the new offset.
+            self.tonal_thresh_db = self._fit_threshold(self._tonal_stat, self.tonal_base_db, self.tonal_min_db, self.tonal_max_db)
+            self.peak_thresh_db = self._fit_threshold(self._peak_stat, self.peak_base_db, self.peak_min_db, self.peak_max_db)
+        else:
+            self.tonal_thresh_db = self.tonal_base_db
+            self.peak_thresh_db = self.peak_base_db
+
     def request_adaptive_reset(self) -> None:
         """QSY / band / mode change: drop the learned tonal/peak baselines at the next hop (thread-safe).
 
@@ -665,16 +807,149 @@ class ChannelBusyDetector:
         """
         self._adaptive_reset_pending = True
 
+    # ------------------------------------------------------------------
+    # fix11: per-band memory of the learned noise model. A QSY away from a band parks that band's learned
+    # noise-only statistics; a QSY back to the band restores them, so the detector starts from the band's last
+    # learned state instead of the fixed defaults (which sit inside a lumpy DAX floor).
+    # ------------------------------------------------------------------
+    def request_band_context(self, band: str | None, initial: bool = False) -> None:
+        """Tell the detector which amateur band the dial is on (thread-safe; applied at the next hop).
+
+        ``initial=True`` only records the band the current learning belongs to (no QSY happened).
+        """
+        if initial:
+            if self._band_key is None:
+                self._initial_band = band
+            return
+        self._pending_band = band
+
+    def _note_decision(self, was_busy: bool, frame_busy: bool, now_s: float) -> None:
+        """fix11 test aid: period counters (unbiased busy share, flips, hot hops per branch) and the inputs of the
+        hop that asserted BUSY / the last hot hop before it cleared."""
+        with self._period_lock:
+            self._note_decision_locked(was_busy, frame_busy)
+
+    def _note_decision_locked(self, was_busy: bool, frame_busy: bool) -> None:
+        p = self._period
+        p["hops"] += 1
+        p["busy_hops"] += int(self._busy)
+        if frame_busy:
+            br = p["hot_hops_by_branch"]
+            for b in (self.last_branch or "?").split("+"):
+                br[b] = br.get(b, 0) + 1
+            self._last_hot_inputs = {"branch": self.last_branch, **self.last_inputs}
+        if self._busy != was_busy:
+            p["flips"] += 1
+            if self._busy:
+                self.last_assert_inputs = {"branch": self.last_branch, **self.last_inputs}
+            else:
+                self.last_release_inputs = dict(self._last_hot_inputs or {})
+
+    def take_period_stats(self) -> dict[str, Any]:
+        """Counters since the previous call (thread-safe swap); for the periodic BUSY snapshot."""
+        with self._period_lock:
+            p, self._period = self._period, self._new_period()
+        hops = max(1, p["hops"])
+        return {
+            "period_sec": round(p["hops"] * self.hop_sec, 1),
+            "busy_share": round(p["busy_hops"] / hops, 3),
+            "flips": p["flips"],
+            "hot_share_by_branch": {k: round(v / hops, 3) for k, v in sorted(p["hot_hops_by_branch"].items())},
+        }
+
+    @staticmethod
+    def _new_period() -> dict[str, Any]:
+        return {"hops": 0, "busy_hops": 0, "flips": 0, "hot_hops_by_branch": {}}
+
+    def _snapshot_band(self) -> None:
+        key = self._band_key
+        if key is None or key == UNKNOWN_BAND or not self._adapt_ever_ready:
+            return
+        self._band_memory.pop(key, None)  # re-insert: oldest-first eviction order
+        self._band_memory[key] = {
+            "tonal": (self._tonal_stat._ring.copy(), self._tonal_stat._n, self._tonal_stat._pos),
+            "peak": (self._peak_stat._ring.copy(), self._peak_stat._n, self._peak_stat._pos),
+            "slow": (self._slow_stat._ring.copy(), self._slow_stat._n, self._slow_stat._pos),
+            "at": time.monotonic(),
+        }
+        # keep memory bounded (one entry per amateur band)
+        while len(self._band_memory) > 12:
+            self._band_memory.pop(next(iter(self._band_memory)))
+
+    def _restart_floor(self) -> None:
+        self._hist_len = 0
+        self._hist_pos = 0
+        self._sub_floor_db = None
+        self._noise_floor_db = None
+        self._active_mask = np.ones(self._n_subbands, dtype=bool)
+        self._recent_pwr.clear()
+
+    def _restore_band(self, key: str | None) -> bool:
+        mem = self._band_memory.get(key) if key is not None else None
+        if mem is None:
+            return False
+        if time.monotonic() - float(mem.get("at", 0.0)) > self.band_memory_max_age_sec:
+            # Too old to trust (band, antenna or noise may have changed): relearn from scratch.
+            self._band_memory.pop(key, None)
+            return False
+        for stat, name in ((self._tonal_stat, "tonal"), (self._peak_stat, "peak"), (self._slow_stat, "slow")):
+            ring, n, pos = mem[name]
+            if ring.shape != stat._ring.shape:
+                return False
+            stat._ring[:] = ring
+            stat._n = n
+            stat._pos = pos
+        return True
+
     def _reset_adaptive_now(self) -> None:
         self._adaptive_reset_pending = False
+        self._snapshot_band()
+        new_band = self._pending_band
+        old_band = self._band_key if self._band_key is not None else self._initial_band
+        if new_band is not None:
+            if old_band is not None and new_band != old_band:
+                # fix11: a different band (or passband) has a different floor (10 m sits ~11 dB over 40 m on
+                # Andrew's DAX). Carrying the old 35 s floor history over made a 40 -> 10 m QSY read wideband
+                # BUSY for ~30 s and a 10 -> 40 m QSY nearly deaf for as long. Start the floor history afresh.
+                self._restart_floor()
+            self._band_key = new_band
+        self._pending_band = None
+        self._adapt_ever_ready = False
+        self.adapt_held = False
         self._tonal_stat.reset()
         self._peak_stat.reset()
         self._adapt_slots.clear()
+        self._slow_stat.reset()
+        self._slow_ema = None
+        self._slow_prev_frame = None
+        self._slow_tot_hist.clear()
+        self._slow_short.clear()
+        self._slow_med = None
+        self._slow_bg_ema = None
+        self._slow_hops = 0
+        self._slow_run = 0.0
+        self.slow_contrast_db = 0.0
+        self.slow_confirm_contrast_db = 0.0
+        self.slow_thresh_db = self.slow_max_db + self.threshold_offset_db
+        self._slow_after_impulse = False
+        self._slow_short.clear()
+        self._blk_hist.clear()
+        self.last_crest_db = 0.0
+        self.last_static = False
+        self.last_sustained = False
+        self._last_nonimp_hot_sec = -1e9
         self._evid_peak.clear()
         self._evid_tonal.clear()
         self._evid_until = -1e9
         self.last_signal_evidence = False
         self.last_evidence_hit = False
+        self.band_restored = False
+        if self.adaptive and self._restore_band(self._band_key):
+            # Restored statistics count as ready: refit now, and hold them if the spread test is not met yet.
+            self._adapt_ever_ready = True
+            self.band_restored = True
+            self._update_adaptive_thresholds()
+            return
         self.tonal_thresh_db = self.tonal_base_db
         self.peak_thresh_db = self.peak_base_db
         self.adapt_ready = False
@@ -729,11 +1004,23 @@ class ChannelBusyDetector:
         tb = self._tonal_stat.recompute()
         pb = self._peak_stat.recompute()
         if tb is None or pb is None or not self._learning_spread_ok():
-            self.adapt_ready = False
-            self.tonal_thresh_db = self.tonal_base_db
-            self.peak_thresh_db = self.peak_base_db
-            return
-        self.adapt_ready = True
+            if self._adapt_ever_ready and tb is not None and pb is not None and self.hold_learned_on_lapse:
+                # fix11: a busy channel (e.g. sustained FT8) starves the spread test of noise-only hops, but the
+                # learned noise statistics are still in the ring. Keep using them (refit below) instead of
+                # dropping back to the fixed 9/8 dB defaults, which sit inside a lumpy DAX floor and held BUSY
+                # on through the gaps between FT8 slots. Only a QSY / mode reset clears the learned state.
+                self.adapt_ready = True
+                self.adapt_held = True
+            else:
+                self.adapt_ready = False
+                self.adapt_held = False
+                self.tonal_thresh_db = self.tonal_base_db
+                self.peak_thresh_db = self.peak_base_db
+                return
+        else:
+            self.adapt_ready = True
+            self.adapt_held = False
+            self._adapt_ever_ready = True
         self.tonal_thresh_db = self._fit_threshold(self._tonal_stat, self.tonal_base_db, self.tonal_min_db, self.tonal_max_db)
         self.peak_thresh_db = self._fit_threshold(self._peak_stat, self.peak_base_db, self.peak_min_db, self.peak_max_db)
 
@@ -750,7 +1037,10 @@ class ChannelBusyDetector:
         learned += self.threshold_offset_db
         ceiling = min(max_db, stat.p50_db + self.max_over_median_db + self.threshold_offset_db)
         ceiling = max(ceiling, base_db)
-        return float(min(max(learned, min_db), ceiling))
+        # fix11 lower guardrail: never below the fixed default (base), so a quiet receiver floor (e.g. 10 m at
+        # night) cannot make the learned threshold trigger-happy.
+        floor = max(min_db, base_db)
+        return float(min(max(learned, floor), ceiling))
 
     def adaptive_levels(self) -> dict[str, Any]:
         """Learned baselines behind the current tonal / peak thresholds (for logs)."""
@@ -761,6 +1051,7 @@ class ChannelBusyDetector:
         return {
             "adaptive": bool(self.adaptive),
             "adapt_ready": bool(self.adapt_ready),
+            "adapt_held": bool(self.adapt_held),  # fix11: learned thresholds kept although the spread test lapsed
             "tonal_db": r(self.last_tonal_db),
             "peak_stat_db": r(self.last_peak_db),
             "tonal_learned_db": r(self._tonal_stat.baseline_db),
@@ -775,6 +1066,12 @@ class ChannelBusyDetector:
             "learned_hops": int(min(self._tonal_stat.count, self._peak_stat.count)),
             "learned_slots": int(self._learned_slot_count()),
             "signal_evidence": bool(self.last_signal_evidence),
+            "slow_contrast_db": r(self.slow_contrast_db),
+            "slow_thresh_db": r(self.slow_thresh_db),
+            "band_restored": bool(self.band_restored),
+            "band": self._band_key,
+            "crest_db": r(self.last_crest_db),  # fix11: 0.5 s crest of 5 ms block energies (static if >= 8)
+            "impulsive_static": bool(self.last_static),
         }
 
     def push(self, chunk: np.ndarray) -> bool:
@@ -832,9 +1129,152 @@ class ChannelBusyDetector:
         if len(self._shape_hist) >= self.background_len:
             self._background_db = np.maximum(0.0, np.percentile(self._shape_hist, 10.0, axis=0))
 
+    def _update_slow_contrast(self, pwr: np.ndarray) -> None:
+        """fix11 slow per-frequency contrast (weak steady narrow signals).
+
+        Per FFT bin (~16 Hz): an exponential time average (slow_avg_sec) of the power, minus the higher of the
+        medians of the bins 47-187 Hz below and 47-187 Hz above; the best single bin or 3-bin run over 150-2650 Hz. Averaging
+        over time pulls a weak steady signal (FT8, CW, a slow digital mode) out of the per-bin noise scatter;
+        receiver noise and broadband static raise all bins together and cancel in the contrast. It is a
+        ratio of powers, so it does not depend on the absolute level (preamp, DAX gain).
+
+        Static crashes: hops whose total power is more than 2x (3 dB over) the median of the last ~0.5 s are left out of
+        the average (frozen), so a crash cannot paint its random spectrum into it.
+        Release: the same bins must also stand out in the last ~0.1 s (`slow_confirm_db`), so the branch lets
+        go within about 0.1 s of the signal ending instead of waiting for the average to decay.
+        """
+        p = np.nan_to_num(np.asarray(pwr, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+        if self._slow_nb is None or self._slow_nb_len != len(p):
+            f = np.fft.rfftfreq(2 * (len(p) - 1), d=1.0 / self.fs_audio)
+            df = float(f[1] - f[0])
+            lo, hi = max(1, int(round(47.0 / df))), max(2, int(round(187.0 / df)))
+            b = np.flatnonzero((f >= 150.0) & (f <= 2650.0))
+            nb = np.full((2, len(b), hi - lo + 1), -1)
+            for q, i in enumerate(b):
+                for side, sgn in ((0, -1), (1, 1)):
+                    r = [i + sgn * d for d in range(lo, hi + 1) if 0 <= i + sgn * d < len(f)]
+                    nb[side, q, : len(r)] = r
+            self._slow_bins, self._slow_nb, self._slow_nb_len = b, nb, len(p)
+            self._slow_bin_sub = None
+            self._slow_ema = None
+        tot = float(np.sum(p[self._slow_bins]))
+        self._slow_tot_hist.append(tot)
+        if len(self._slow_tot_hist) > 24:
+            self._slow_tot_hist.pop(0)
+        # Receiver noise summed over ~150 bins varies well under 1 dB hop to hop, and a weak signal adds less
+        # than 1 dB, so a hop 3 dB over the recent median is a crash (or a strong onset the tonal branch
+        # catches anyway). The hop after one is skipped too: the 64 ms window still holds its tail.
+        jump = len(self._slow_tot_hist) >= 8 and tot > 2.0 * float(np.median(self._slow_tot_hist))
+        impulsive = jump or self._slow_after_impulse
+        self._slow_after_impulse = jump
+        if not impulsive:
+            self._slow_short.append(p)
+            if len(self._slow_short) > 5:
+                self._slow_short.pop(0)
+        if self._slow_ema is None:
+            if impulsive:
+                return
+            self._slow_ema = p.copy()
+            self._slow_hops = 0
+        elif not impulsive:
+            a = 1.0 - math.exp(-self.hop_sec / max(self.slow_avg_sec, self.hop_sec))
+            self._slow_ema += a * (p - self._slow_ema)
+        self._slow_hops += 1
+        c = self._contrast3(self._slow_ema)
+        excl = self._slow_excluded_bins()
+        if excl is not None:
+            c = np.where(excl, -np.inf, c)
+        if self._slow_hops * self.hop_sec >= 3.0 * self.slow_avg_sec:
+            # A bin that stands out nearly all the time (> 90% over `background_sec`, as for the peak branch) is
+            # local background: a spur or carrier. Bins already standing out when the slow branch starts are
+            # taken as present all along, so a spur below the fixed thresholds never reads BUSY by itself.
+            hot = (c >= self.slow_thresh_db).astype(np.float64)
+            if self._slow_bg_ema is None or len(self._slow_bg_ema) != len(c):
+                # Only bins already far out (>= slow_max_db) at start are presumed to be a spur all along; a
+                # weaker signal on the air at start is not notched out (fix11 review).
+                self._slow_bg_ema = (c >= self.slow_max_db + self.threshold_offset_db).astype(np.float64)
+            else:
+                a_bg = 1.0 - math.exp(-self.hop_sec / max(self._slow_bg_sec, 1.0))
+                self._slow_bg_ema += a_bg * (hot - self._slow_bg_ema)
+            c = np.where(self._slow_bg_ema > 0.9, -np.inf, c)
+        k = int(np.argmax(c))
+        best = float(c[k])
+        self.slow_contrast_db = best if math.isfinite(best) else 0.0
+        self.slow_confirm_contrast_db = 0.0
+        if self._slow_short:
+            cs = self._contrast3(np.mean(self._slow_short, axis=0))
+            lo, hi = max(0, k - 1), min(len(cs), k + 2)
+            v = float(np.max(cs[lo:hi]))
+            self.slow_confirm_contrast_db = v if math.isfinite(v) else 0.0
+
+    def _slow_excluded_bins(self) -> np.ndarray | None:
+        """Slow-band bins inside a notched birdie sub-band or outside the active RX passband."""
+        if self._slow_bin_sub is None or len(self._slow_bin_sub) != len(self._slow_bins):
+            f_slow = self._slow_bins * (self.fs_audio / (2.0 * (self._slow_nb_len - 1)))
+            f_fft = np.fft.rfftfreq(self.n_fft, d=1.0 / self.fs_audio)[self._band_idxs]
+            sub_lo = f_fft[:: self._subband_bins][: self._n_subbands] - 0.5 * (f_fft[1] - f_fft[0])
+            width = self._subband_bins * float(f_fft[1] - f_fft[0])
+            k = np.floor((f_slow - sub_lo[0]) / width).astype(int)
+            self._slow_bin_sub = np.where((k >= 0) & (k < self._n_subbands), k, -1)
+        k = self._slow_bin_sub
+        bad = (k < 0) | (~self._active_mask[np.clip(k, 0, self._n_subbands - 1)]) | self._birdie[np.clip(k, 0, self._n_subbands - 1)]
+        return bad
+
+    def _contrast3(self, spec: np.ndarray) -> np.ndarray:
+        """Per bin in the slow band: max(single bin, centred 3-bin mean) minus the higher one-sided neighbour median (dB)."""
+        db = 10.0 * np.log10(spec + 1e-20)
+        nbm = np.where(self._slow_nb < 0, np.nan, db[np.maximum(self._slow_nb, 0)])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN side at the spectrum edge
+            sides = np.nanmedian(nbm, axis=2)
+        # The higher of the two one-sided medians: a filter skirt or tilt is high on one side only, so it
+        # cannot pass for a signal; a real signal stands above both sides.
+        ref = np.nanmax(np.where(np.isfinite(sides), sides, -np.inf), axis=0)
+        c1 = db[self._slow_bins] - ref
+        lin = spec[self._slow_bins]
+        if len(lin) >= 3:
+            m3 = np.convolve(lin, np.ones(3) / 3.0, mode="same")
+            c3 = 10.0 * np.log10(m3 + 1e-20) - ref
+            c1 = np.maximum(c1, c3)
+        return np.where(np.isfinite(c1), c1, -np.inf)
+
     def _process_frame(self, frame: np.ndarray, now_s: float) -> None:
+        if self._initial_band is not None:
+            if self._band_key is None:
+                self._band_key = self._initial_band
+            self._initial_band = None
         if self._adaptive_reset_pending:
             self._reset_adaptive_now()
+        if self._pending_sensitivity is not None:
+            self._apply_sensitivity_now()
+        if self.static_crest_db > 0.0:
+            # fix11 (80 m static): 5 ms block energies of the newest hop, kept for ~0.5 s. Their spread
+            # (95th minus 20th percentile, dB) is the crest: ~4-5 dB for receiver noise, FT8, OFDM or a steady
+            # carrier; 10-14 dB for impulsive static (fast-attack crashes on 80 m at night).
+            new = np.nan_to_num(np.asarray(frame[-self.hop :], dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+            blk = max(16, int(round(0.005 * self.fs_audio)))
+            nb = len(new) // blk
+            if nb:
+                e = np.mean(np.square(new[: nb * blk]).reshape(nb, blk), axis=1)
+                self._blk_hist.extend(float(v) for v in e)
+                keep = max(8, int(round(0.5 / 0.005)))
+                if len(self._blk_hist) > keep:
+                    del self._blk_hist[: len(self._blk_hist) - keep]
+                if len(self._blk_hist) >= keep // 2:
+                    hi_e, lo_e = np.percentile(self._blk_hist, [95.0, 20.0])
+                    long_crest = float(10.0 * math.log10((hi_e + 1e-20) / (lo_e + 1e-20)))
+                    # A signal that just switched on also shows a big crest until it fills ~80% of the 0.5 s
+                    # window, so a wideband-only onset is gated for up to ~0.4 s (tonal signals are not gated).
+                    self.last_crest_db = long_crest
+                    # A sustained signal (an SSB syllable, a data burst, the first 0.4 s of any signal) holds
+                    # every 5 ms block of the last `static_sustain_sec` >= 6 dB over the window's 20th
+                    # percentile; a crash spikes and decays. Such a hop is never treated as impulsive static.
+                    ns = max(2, int(round(self.static_sustain_sec / 0.005)))
+                    tail = self._blk_hist[-ns:]
+                    self.last_sustained = len(tail) >= ns and (
+                        float(np.mean(np.asarray(tail) >= lo_e * 10.0 ** (self.static_sustain_db / 10.0)))
+                        >= self.static_sustain_frac
+                    )
         spec = np.fft.rfft(frame * self._window)
         pwr = (spec.real ** 2 + spec.imag ** 2) / max(self._win_norm, 1e-18)
         band_pwr = pwr[self._band_idxs]
@@ -864,6 +1304,16 @@ class ChannelBusyDetector:
         # 2. Sub-band spectrum (~70 Hz resolution) & stationary narrow-spur (birdie) tracking
         sub_pwr = band_pwr.reshape(self._n_subbands, self._subband_bins).sum(axis=1)
         sub_db = 10.0 * np.log10(sub_pwr + 1e-18)
+        if self.slow_contrast:
+            # Frames overlap by n_fft - hop. The previous frame's first hop plus this frame is a contiguous
+            # n_fft + hop span: finer bins (~16 Hz) for the slow branch at no extra latency.
+            prev = self._slow_prev_frame
+            fr = np.nan_to_num(np.asarray(frame, dtype=np.float64), nan=0.0, posinf=0.0, neginf=0.0)
+            self._slow_prev_frame = fr.copy()
+            if prev is not None and len(prev) == len(fr):
+                long_frame = np.concatenate([prev[: self.hop], fr])
+                lp = np.abs(np.fft.rfft(long_frame * self._slow_win)) ** 2
+                self._update_slow_contrast(lp)
 
         # Reference passband floor for birdie check: 5th-strongest sub-band inside active mask (works on 500 Hz filters too!)
         act_sub_db = sub_db[self._active_mask]
@@ -903,6 +1353,7 @@ class ChannelBusyDetector:
 
         # 3. Tonal / narrowband detection (passband-aware so 500 Hz RX filters stay clear on noise!)
         evidence_busy = False
+        wide_margin_db = float("nan")
         if self._sub_floor_db is None:
             # Startup (first ~0.1 s before floor initializes): compare peak vs 5th-highest subband
             # (500 Hz filter has >=6 flat passband subbands so peak - 5th stays <5 dB; CW/FT8 jumps >10 dB!)
@@ -956,7 +1407,28 @@ class ChannelBusyDetector:
             else:
                 assert self._noise_floor_db is not None
                 eff_floor_db = self._noise_floor_db
-            wide_busy = eff_total_db >= (eff_floor_db + self.wideband_thresh_db)
+            wide_margin_db = eff_total_db - (eff_floor_db + self.wideband_thresh_db)
+            impulsive_static = (
+                self.static_crest_db > 0.0
+                and self.last_crest_db >= self.static_crest_db
+                and not self.last_sustained
+            )
+            wide_busy = wide_margin_db >= 0.0
+            broadband_hop = (
+                bool(np.mean(delta_sub >= 6.0) >= self.static_broadband_frac) if len(delta_sub) else False
+            )
+            self.last_static = False
+            if impulsive_static and (wide_busy or (tonal_busy and broadband_hop)):
+                # fix11: impulsive broadband static. Level alone cannot tell a crash or a static storm from a
+                # wideband signal, but its time structure can: over the last 0.5 s the crest is far above the
+                # ~4-5 dB of noise-like signals (FT8, PSK, OFDM, a carrier, or a strong signal with static on
+                # top, which pulls the crest down). Such hops do not vote BUSY on the wideband branch, nor on
+                # the tonal/peak branch when the whole passband is up (a crash's random spectral shape).
+                # Narrow signals in a quiet hop, signal evidence and the slow-contrast branch still vote.
+                self.last_static = True
+                wide_busy = False
+                if broadband_hop:
+                    tonal_busy = False
             # Arm AGC-ducking guard whenever signal is strong, WITHOUT blocking upward floor adaptation
             # on permanent +6/+10 dB noise steps (only ducked frames below floor+1 dB are excluded!)
             if eff_total_db >= (eff_floor_db + 8.0):
@@ -984,6 +1456,15 @@ class ChannelBusyDetector:
                 self._tonal_stat.add(tonal_db)
                 self._peak_stat.add(peak_db)
                 self._note_admitted(now_s)
+                if (
+                    self.slow_contrast
+                    and self._slow_hops * self.hop_sec >= 3.0 * self.slow_avg_sec
+                    # never learn a hop whose slow contrast is already over the slow threshold: a weak steady
+                    # signal that the one-hop evidence test misses would otherwise drag the slow threshold up.
+                    # Until the first fit everything noise-only is learned (no truncation at a guessed level).
+                    and (self._slow_med is None or self.slow_contrast_db < self.slow_thresh_db)
+                ):
+                    self._slow_stat.add(self.slow_contrast_db)
             if self.adaptive and self._hop_count % 12 == 0:
                 # About every 0.25 s: the percentile fits are too costly to run on every 21 ms hop.
                 self._update_adaptive_thresholds()
@@ -1000,7 +1481,30 @@ class ChannelBusyDetector:
 
         self.last_tonal_db = tonal_db
         self.last_peak_db = peak_db
-        frame_busy = bool(tonal_busy or wide_busy)
+        slow_busy = False
+        if self.slow_contrast and self._slow_hops * self.hop_sec >= 3.0 * self.slow_avg_sec:
+            st = self._slow_stat
+            if st.count >= st.min_samples:
+                if self._hop_count % 12 == 0 or self._slow_med is None:
+                    v = st._ring[: st._n]
+                    med = float(np.median(v))
+                    mad = float(np.median(np.abs(v - med)))
+                    self._slow_med, self._slow_mad = med, max(mad, 0.05)
+                # Robust noise model (Andrew, fix11): median + k * MAD of the noise-only slow contrast. A weak
+                # signal on a minority of the learned hops barely moves either, unlike a tail percentile.
+                learned = self._slow_med + self.slow_k_mad * self._slow_mad + self.threshold_offset_db
+                lo_c = self.slow_min_db + self.threshold_offset_db
+                hi_c = self.slow_max_db + self.threshold_offset_db
+                self.slow_thresh_db = float(min(max(learned, lo_c), hi_c))
+            else:
+                # Not learned yet: the slow branch does not vote (startup uses the fixed thresholds, as fix10).
+                self.slow_thresh_db = self.slow_max_db + self.threshold_offset_db
+            hot = st.count >= st.min_samples and self.slow_contrast_db >= self.slow_thresh_db and self.slow_confirm_contrast_db >= self.slow_confirm_db
+            self._slow_run = min(self.slow_dwell_sec, max(0.0, self._slow_run + (self.hop_sec if hot else -self.hop_sec)))
+            slow_busy = hot and self._slow_run >= self.slow_dwell_sec - 1e-9
+        self.last_slow_busy = bool(slow_busy)
+        self._last_wide_busy, self._last_tonal_busy = bool(wide_busy), bool(tonal_busy)
+        frame_busy = bool(tonal_busy or wide_busy or slow_busy)
         # Clearly over a threshold (not a noise maximum grazing it): BUSY may assert without the dwell.
         # Wideband-only frames still go through the dwell: a lumpy floor can lift total power briefly.
         self._frame_strong = bool(
@@ -1031,8 +1535,27 @@ class ChannelBusyDetector:
             if evidence_busy:
                 branches.append("evidence")
                 margins["evidence"] = max(tonal_db - self.tonal_base_db, peak_db - self.peak_base_db)
+            if slow_busy:
+                branches.append("slow")
+                margins["slow"] = self.slow_contrast_db - self.slow_thresh_db
         self.last_branch = "+".join(branches)
         self.last_branch_margins = {k: round(float(v), 1) for k, v in margins.items()}
+        # fix11 test aid: every input of this hop's decision, margins signed (negative = below its threshold).
+        def _m(a: float, b: float) -> float | None:
+            v = float(a) - float(b)
+            return round(v, 1) if math.isfinite(v) else None
+
+        self.last_inputs = {
+            "tonal_margin_db": _m(tonal_db, self.tonal_thresh_db),
+            "peak_margin_db": _m(peak_db, self.peak_thresh_db),
+            "wideband_margin_db": None if self._sub_floor_db is None else _m(wide_margin_db, 0.0),
+            "slow_margin_db": _m(self.slow_contrast_db, self.slow_thresh_db),
+            "slow_confirm_db": round(float(self.slow_confirm_contrast_db), 1),
+            "crest_db": round(float(self.last_crest_db), 1),
+            "impulsive_static": bool(self.last_static),
+            "evidence_hit": bool(self.last_evidence_hit),
+            "frame_busy": bool(frame_busy),
+        }
 
         # 4. Update 35 s rolling per-subband floor history (skip post-TX/post-burst AGC ducking!)
         if self._sub_floor_db is None:
@@ -1054,15 +1577,38 @@ class ChannelBusyDetector:
 
         # fix10: assert once the vote has been met for `assert_dwell_sec` worth of hops (leaky count), or at once
         # when this hop is clearly over a threshold; release `hang_sec` after the last hot vote.
+        was_busy = self._busy
+        if frame_busy:
+            # fix11: a BUSY stretch carried only by impulsive wideband hops (static crashes: wideband-only, crest
+            # >= `wide_impulse_crest_db`, not sustained) releases after `impulsive_hang_sec` instead of
+            # `hang_sec`, so one crash no longer holds TX for 1.5 s. Any other hot hop (tonal/peak/slow/evidence,
+            # or a sustained / low-crest wideband hop) within the stretch or the vote window before it restores
+            # the full hang.
+            wide_only = (
+                self._last_wide_busy
+                and not self._last_tonal_busy
+                and not self.last_slow_busy
+                and self.last_crest_db >= self.wide_impulse_crest_db
+                and not self.last_sustained
+            )
+            if not wide_only:
+                self._last_nonimp_hot_sec = now_s
         if sum(self._votes) >= self.votes_needed:
             self._hot_run = min(self._hot_run + 1, self._dwell_hops + 1)
             if self._busy or self._frame_strong or self._hot_run >= self._dwell_hops:
+                if not self._busy:
+                    self._busy_since_sec = now_s
                 self._busy = True
                 self._last_busy_sec = now_s
         else:
             self._hot_run = max(0, self._hot_run - 1)
-            if self._busy and (now_s - self._last_busy_sec) >= self.hang_sec:
-                self._busy = False
+            if self._busy:
+                window_sec = self.votes_window * self.hop_sec + self.assert_dwell_sec
+                impulsive_only = self._last_nonimp_hot_sec < self._busy_since_sec - window_sec
+                hang = self.impulsive_hang_sec if impulsive_only else self.hang_sec
+                if (now_s - self._last_busy_sec) >= hang:
+                    self._busy = False
+        self._note_decision(was_busy, frame_busy, now_s)
 
 
 # ---------------------------------------------------------------------------
@@ -2110,6 +2656,11 @@ def busy_levels(backend: Any) -> dict[str, Any]:
         "votes": f"{sum(getattr(det, '_votes', []))}/{getattr(det, 'votes_window', 7)}",
         "votes_needed": getattr(det, "votes_needed", 5),
         **(det.adaptive_levels() if hasattr(det, "adaptive_levels") else {}),
+        # fix11 test aids: this hop's decision inputs (signed margins), and those of the hop that asserted BUSY
+        # and of the last hot hop before it cleared (a busy_change snapshot is taken a little after the change).
+        "inputs": dict(getattr(det, "last_inputs", {}) or {}),
+        "assert_inputs": dict(getattr(det, "last_assert_inputs", {}) or {}),
+        "release_inputs": dict(getattr(det, "last_release_inputs", {}) or {}),
     }
 
 
@@ -2139,6 +2690,17 @@ def format_busy_levels(levels: dict[str, Any]) -> str:
             f"peak +{f(levels.get('peak_learned_db'))} dB"
             if levels.get("adapt_ready")
             else ("; thresholds still learning (fixed)" if levels.get("adaptive") else "")
+        )
+        + (
+            f"; slow {f(levels.get('slow_contrast_db'))}/{f(levels.get('slow_thresh_db'))} dB, crest {f(levels.get('crest_db'))} dB"
+            + ("" if not levels.get("band") else f", band {levels.get('band')}")
+            if levels.get("slow_thresh_db") is not None
+            else ""
+        )
+        + (
+            f"; tripped by {(levels.get('assert_inputs') or {}).get('branch') or '?'}"
+            if levels.get("assert_inputs")
+            else ""
         )
     )
 
