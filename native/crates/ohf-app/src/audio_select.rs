@@ -17,7 +17,7 @@ pub enum AudioSelection {
     Missing { text: String },
 }
 
-fn is_numeric(value: &str) -> bool {
+pub fn is_numeric(value: &str) -> bool {
     let v = value.trim();
     !v.is_empty() && v.chars().all(|c| c.is_ascii_digit())
 }

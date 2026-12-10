@@ -20,7 +20,7 @@ def build_version(app_dir: Path | None = None) -> str | None:
             return None
         app_dir = Path(sys.executable).resolve().parent
     try:
-        text = (Path(app_dir) / BUILD_VERSION_FILE).read_text(encoding="utf-8").strip()
+        text = (Path(app_dir) / BUILD_VERSION_FILE).read_text(encoding="utf-8-sig").strip()
     except (OSError, UnicodeDecodeError):
         return None
     return text.splitlines()[0][:80] if text else None

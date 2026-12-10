@@ -744,6 +744,10 @@ def cli_daemon(argv: list[str] | None = None) -> int:
         try:
             while not stop_flag:
                 time.sleep(0.25)
+        except BaseException as exc:
+            if not stop_reason:
+                stop_reason = f"error: {type(exc).__name__}: {exc}"[:200]
+            raise
         finally:
             print("\n[ohf-daemon] Shutting down cleanly...", flush=True)
             # Log first: the GUI kills a daemon that is still closing after 4 s, so an event written only
@@ -752,7 +756,10 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 try:
                     logger.log_event("shutdown", reason=stop_reason or "stopped", status=engine.get_status())
                 except Exception:
-                    logger.log_event("shutdown", reason=stop_reason or "stopped")
+                    try:
+                        logger.log_event("shutdown", reason=stop_reason or "stopped")
+                    except Exception:
+                        pass  # logging must never block teardown
             engine.stop()
             if kiss is not None:
                 kiss.stop()
@@ -763,8 +770,10 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             api.stop()
             backend.close()
             if logger is not None:
-                logger.log_event("shutdown_complete")
-                logger.close()
+                try:
+                    logger.log_event("shutdown_complete")
+                finally:
+                    logger.close()
         return 0
     finally:
         if managed_rigctld is not None:

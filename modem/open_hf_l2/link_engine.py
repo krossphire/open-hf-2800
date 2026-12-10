@@ -1923,9 +1923,11 @@ class OpenHFLinkEngine:
             return False
         if self.tx_hold or self._stopping:
             return False
-        # Close any BUSY hold now, as sending starts: the run loop only checks again after this
-        # (blocking) transmission, so "TX hold ended" would otherwise count the air time as held.
-        self._track_busy_hold(time.monotonic(), self.is_tx_held())
+        # Close any BUSY hold now, as gated sending starts: the run loop only checks again after this
+        # (blocking) transmission, so "TX hold ended" would otherwise count the air time as held. Only a
+        # send that just passed listen-before-talk ends the hold; ungated control frames leave it alone.
+        if pre_tx_gate is not None:
+            self._track_busy_hold(time.monotonic(), False)
 
         slot_s = f" @{carrier_hz:.0f}Hz" if abs(carrier_hz - USB_CARRIER_HZ) > 1.0 else ""
         self._trace(f"[TX] {label} seq={seq_num} gear={gear_id} rv={rv}{slot_s} ({len(wire_bytes)} B, {tx_res.duration_sec:.2f}s)")
@@ -2003,9 +2005,11 @@ class OpenHFLinkEngine:
             return False
         if self.tx_hold or self._stopping:
             return False
-        # Close any BUSY hold now, as sending starts: the run loop only checks again after this
-        # (blocking) transmission, so "TX hold ended" would otherwise count the air time as held.
-        self._track_busy_hold(time.monotonic(), self.is_tx_held())
+        # Close any BUSY hold now, as gated sending starts: the run loop only checks again after this
+        # (blocking) transmission, so "TX hold ended" would otherwise count the air time as held. Only a
+        # send that just passed listen-before-talk ends the hold; ungated control frames leave it alone.
+        if pre_tx_gate is not None:
+            self._track_busy_hold(time.monotonic(), False)
 
         mode_s = "G0/500Hz" if bcn.narrow_mode else "G1/Wide"
         self._trace(

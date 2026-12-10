@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import atexit
+import collections
 import math
 import os
 from pathlib import Path
@@ -442,9 +443,11 @@ class ChannelBusyDetector:
       7. Signal-evidence trip (fix10): a hop whose tonal or peak maximum has stayed in one place (see
          `_signal_evidence`) and is at least at the fixed default threshold counts as hot even under a higher
          learned threshold, so weak steady CW / FT8 / RTTY / PSK keeps reading BUSY on a lumpy floor.
-      8. Dwell and clear hold (fix10): BUSY asserts only after the 5-of-7 vote has held for `assert_dwell_sec`
-         (0.15 s) and releases `hang_sec` (1.5 s) after the last hot vote, so isolated noise maxima do not
-         toggle it and short gaps inside a real transmission do not open a TX window.
+      8. Dwell and clear hold (fix10): BUSY asserts once the 5-of-7 vote has been met for `assert_dwell_sec`
+         (0.17 s, a leaky hop count so the gaps between CW elements or FSK tones do not restart it), or at once
+         on a hop at least `strong_margin_db` over a threshold, and releases `hang_sec` (1.5 s) after the last
+         hot vote, so isolated noise maxima do not toggle it and short gaps inside a real transmission do not
+         open a TX window.
     """
 
     def __init__(
@@ -486,7 +489,8 @@ class ChannelBusyDetector:
         adapt_tail_margin_db: float = 1.5,
         max_over_median_db: float = 8.0,
         evidence_trip: bool = True,
-        assert_dwell_sec: float = 0.15,
+        assert_dwell_sec: float = 0.17,
+        strong_margin_db: float = 3.0,
     ) -> None:
         self.fs_audio = float(fs_audio)
         self.votes_window = max(1, int(votes_window))
@@ -519,7 +523,12 @@ class ChannelBusyDetector:
         self.adapt_tail_margin_db = float(adapt_tail_margin_db)
         self.evidence_trip = bool(evidence_trip)
         self.assert_dwell_sec = max(0.0, float(assert_dwell_sec))
-        self._hot_since: float | None = None
+        self.strong_margin_db = float(strong_margin_db)
+        # Leaky count of hops with the vote met: +1 per hot hop, -1 per cold hop, so a dip between CW elements
+        # or FSK tones does not restart the dwell, while sparse noise maxima never build it up.
+        self._dwell_hops = int(round(self.assert_dwell_sec / self.hop_sec))
+        self._hot_run: int = 0
+        self._frame_strong: bool = False
         self.tonal_max_db = self.tonal_base_db + self.max_rise_db
         self.peak_max_db = self.peak_base_db + self.max_rise_db
         self.min_signal_db = float(min_signal_db)
@@ -612,7 +621,7 @@ class ChannelBusyDetector:
         self._votes.clear()
         self._busy = False
         self._last_busy_sec = -1e9
-        self._hot_since = None
+        self._hot_run = 0
         self._agc_settle_until = max(self._agc_settle_until, now_s + self.agc_settle_sec)
 
     def reset_transient(self) -> None:
@@ -623,7 +632,7 @@ class ChannelBusyDetector:
         self._votes.clear()
         self._busy = False
         self._last_busy_sec = -1e9
-        self._hot_since = None
+        self._hot_run = 0
         self._prev_raw_total_db = None
         self._agc_settle_until = max(self._agc_settle_until, now_s + self.agc_settle_sec)
 
@@ -731,8 +740,10 @@ class ChannelBusyDetector:
     def _fit_threshold(self, stat: _StatBaseline, base_db: float, min_db: float, max_db: float) -> float:
         """Learned threshold for one statistic: just above its measured noise, within [min, ceiling]."""
         assert stat.baseline_db is not None and stat.p50_db is not None
+        if not (math.isfinite(stat.baseline_db) and math.isfinite(stat.p50_db)):
+            return float(base_db)  # never let a corrupt statistic set the threshold; fall back to the default
         learned = stat.baseline_db + self.adapt_margin_db
-        if stat.tail_db is not None:
+        if stat.tail_db is not None and math.isfinite(stat.tail_db):
             # The k-spread fit assumes a Gumbel-like tail; on lighter-tailed floors the measured 99th
             # percentile + margin is lower. Taking the lower keeps the fit at least as sensitive as fix6-fix9.
             learned = min(learned, stat.tail_db + self.adapt_tail_margin_db)
@@ -838,7 +849,8 @@ class ChannelBusyDetector:
             self._votes.append(False)
             if len(self._votes) > self.votes_window:
                 self._votes.pop(0)
-            self._hot_since = None
+            self._hot_run = max(0, self._hot_run - 1)
+            self._frame_strong = False
             if self._busy and (now_s - self._last_busy_sec) >= self.hang_sec:
                 self._busy = False
             return
@@ -989,6 +1001,16 @@ class ChannelBusyDetector:
         self.last_tonal_db = tonal_db
         self.last_peak_db = peak_db
         frame_busy = bool(tonal_busy or wide_busy)
+        # Clearly over a threshold (not a noise maximum grazing it): BUSY may assert without the dwell.
+        # Wideband-only frames still go through the dwell: a lumpy floor can lift total power briefly.
+        self._frame_strong = bool(
+            math.isfinite(tonal_db)
+            and math.isfinite(peak_db)
+            and (
+                tonal_db >= self.tonal_thresh_db + self.strong_margin_db
+                or peak_db >= self.peak_thresh_db + self.strong_margin_db
+            )
+        )
         # Which branch says busy this hop, and by how many dB over its threshold (for logs).
         branches: list[str] = []
         margins: dict[str, float] = {}
@@ -1030,16 +1052,15 @@ class ChannelBusyDetector:
         if len(self._votes) > self.votes_window:
             self._votes.pop(0)
 
-        # fix10: assert only after the vote has held for `assert_dwell_sec`; release `hang_sec` after the last hot vote.
+        # fix10: assert once the vote has been met for `assert_dwell_sec` worth of hops (leaky count), or at once
+        # when this hop is clearly over a threshold; release `hang_sec` after the last hot vote.
         if sum(self._votes) >= self.votes_needed:
-            if self._hot_since is None:
-                self._hot_since = now_s
-            if self._busy or (now_s - self._hot_since) >= self.assert_dwell_sec - 1e-9:
+            self._hot_run = min(self._hot_run + 1, self._dwell_hops + 1)
+            if self._busy or self._frame_strong or self._hot_run >= self._dwell_hops:
                 self._busy = True
-            if self._busy:
                 self._last_busy_sec = now_s
         else:
-            self._hot_since = None
+            self._hot_run = max(0, self._hot_run - 1)
             if self._busy and (now_s - self._last_busy_sec) >= self.hang_sec:
                 self._busy = False
 
@@ -2731,7 +2752,10 @@ class RxAudioHealth:
         if self._was_tx:
             self._was_tx = False
             self.last_tx_end = now
-        dbfs = 20.0 * math.log10(max(float(rms), 1e-12))
+        rms = float(rms)
+        if not math.isfinite(rms):
+            return  # a corrupt block says nothing about dropout; the BUSY detector skips it too
+        dbfs = 20.0 * math.log10(max(rms, 1e-12))
         if dbfs < self.SILENT_DBFS:
             if self._silent_since is None:
                 self._silent_since = now
@@ -2830,7 +2854,10 @@ class SoundDeviceBackend(BaseRigBackend):
         self._recent_rms: list[float] = []
         self.input_overflows: int = 0
         self.on_audio_warning: Callable[[str, dict[str, Any]], None] | None = None
-        self._rx_health = RxAudioHealth(self._emit_audio_warning)
+        # RxAudioHealth runs in the PortAudio callback but only queues its events; `_detector_loop` hands them
+        # to `on_audio_warning` (session-log I/O) off the callback thread.
+        self._pending_warnings: collections.deque[tuple[str, dict[str, Any]]] = collections.deque(maxlen=256)
+        self._rx_health = RxAudioHealth(lambda kind, info: self._pending_warnings.append((kind, info)))
 
         block_samples = int(0.05 * AUDIO_FS_HZ)  # 50 ms blocks
         try:
@@ -2849,12 +2876,17 @@ class SoundDeviceBackend(BaseRigBackend):
         self._proc_thread = threading.Thread(target=self._detector_loop, name="ohf-sd-rx", daemon=True)
         self._proc_thread.start()
 
-    def _emit_audio_warning(self, kind: str, info: dict[str, Any]) -> None:
-        if self.on_audio_warning is not None:
+    def _drain_audio_warnings(self) -> None:
+        while self._pending_warnings:
             try:
-                self.on_audio_warning(kind, info)
-            except Exception:
-                pass
+                kind, info = self._pending_warnings.popleft()
+            except IndexError:
+                return
+            if self.on_audio_warning is not None:
+                try:
+                    self.on_audio_warning(kind, info)
+                except Exception:
+                    pass
 
     def _audio_callback(self, indata: np.ndarray, _frames: int, _time_info: Any, _status: Any) -> None:
         tx_active = self._tx_active.is_set()
@@ -2895,6 +2927,7 @@ class SoundDeviceBackend(BaseRigBackend):
 
     def _detector_loop(self) -> None:
         while not self._closed:
+            self._drain_audio_warnings()
             try:
                 blk = self._raw_rx_q.get(timeout=0.1)
             except queue.Empty:

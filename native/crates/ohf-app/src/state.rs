@@ -1111,29 +1111,55 @@ impl AppController {
     /// first start after an update opened audio by the old index (which can point at a different or silent
     /// device) and the names were only filled in after the daemon was already running.
     fn migrate_legacy_audio_before_launch(&self, mut cfg: ClientConfig) -> ClientConfig {
-        use crate::audio_select::{has_legacy_numeric_audio, migrate_legacy_audio};
+        use crate::audio_select::{has_legacy_numeric_audio, is_numeric, migrate_legacy_audio};
         if !has_legacy_numeric_audio(&cfg.audio_in, &cfg.audio_out) {
             return cfg;
         }
-        let (inputs, outputs, _ports, _probe_err) = probe_local_devices(&cfg);
-        if !migrate_legacy_audio(&mut cfg.audio_in, &mut cfg.audio_out, &inputs, &outputs) {
-            return cfg;
-        }
+        let (orig_in, orig_out) = (cfg.audio_in.clone(), cfg.audio_out.clone());
+        let (inputs, outputs, _ports, probe_err) = probe_local_devices(&cfg);
+        let changed = migrate_legacy_audio(&mut cfg.audio_in, &mut cfg.audio_out, &inputs, &outputs);
+        let still_numeric: Vec<&str> = [("in", &cfg.audio_in), ("out", &cfg.audio_out)]
+            .into_iter()
+            .filter(|(_, v)| is_numeric(v))
+            .map(|(k, _)| k)
+            .collect();
         let mut st = self.state.lock().unwrap();
-        st.config.audio_in = cfg.audio_in.clone();
-        st.config.audio_out = cfg.audio_out.clone();
+        // Only replace a field the user has not changed since this start began (the probe takes a moment).
+        let mut applied = false;
+        if cfg.audio_in != orig_in && st.config.audio_in == orig_in {
+            st.config.audio_in = cfg.audio_in.clone();
+            applied = true;
+        }
+        if cfg.audio_out != orig_out && st.config.audio_out == orig_out {
+            st.config.audio_out = cfg.audio_out.clone();
+            applied = true;
+        }
         if st.audio_inputs.is_empty() && st.audio_outputs.is_empty() {
             st.audio_inputs = inputs;
             st.audio_outputs = outputs;
         }
-        let res = st.config.save_profile(st.profile_name.as_deref());
-        st.last_notice = Some(match res {
-            Ok(_) => format!(
-                "Audio devices saved by name: in \"{}\", out \"{}\"",
-                cfg.audio_in, cfg.audio_out
-            ),
-            Err(e) => format!("Config save failed: {e}"),
-        });
+        let mut notice = String::new();
+        if changed && applied {
+            // Saved under the state lock like every other profile save here, so saves cannot land out of order.
+            notice = match st.config.save_profile(st.profile_name.as_deref()) {
+                Ok(_) => format!(
+                    "Audio devices saved by name: in \"{}\", out \"{}\"",
+                    st.config.audio_in, st.config.audio_out
+                ),
+                Err(e) => format!("Config save failed: {e}"),
+            };
+        }
+        if !still_numeric.is_empty() {
+            let which = still_numeric.join(" and ");
+            let why = probe_err.as_deref().map(|e| format!(" (device probe: {e})")).unwrap_or_default();
+            let msg = format!(
+                "Audio {which} is still an old device number that no longer matches a device{why}; pick it again in Settings"
+            );
+            notice = if notice.is_empty() { msg } else { format!("{notice}. {msg}") };
+        }
+        if !notice.is_empty() {
+            st.last_notice = Some(notice);
+        }
         drop(st);
         (self.wake_ui)();
         cfg

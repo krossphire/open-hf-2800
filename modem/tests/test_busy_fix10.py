@@ -101,6 +101,74 @@ def test_strong_signals_on_dax_floor_trip_fast() -> None:
         assert share >= 0.95, f"{kind} +{snr} dB: BUSY only {share:.0%}"
 
 
+def _keyed_cw(n: int, amp: float, wpm: float, rng: np.random.Generator, f: float = 900.0) -> np.ndarray:
+    """Random dits/dahs at `wpm` (PARIS timing): 1-dit element gaps, some 3-dit letter gaps."""
+    dit = 1.2 / wpm
+    y = np.zeros(n)
+    i = 0
+    while i < n:
+        m = int(FS * dit * (1 if rng.random() < 0.55 else 3))
+        y[i : i + m] = 1.0
+        i += m + int(FS * dit * (1 if rng.random() < 0.7 else 3))
+    return amp * y * np.sin(2 * np.pi * f * np.arange(n) / FS)
+
+
+def test_keyed_cw_and_fsk_trip_through_the_dwell() -> None:
+    """The dwell counts hops with the vote met and leaks between CW elements / FSK tones instead of restarting."""
+    noise = _dax_floor(1010, 95.0)
+    t0, dur = 75.0, 12.6
+    for label, wpm in (("cw20", 20.0), ("cw25", 25.0), ("cw35", 35.0)):
+        x = noise.copy()
+        i, m = int(t0 * FS), int(dur * FS)
+        x[i : i + m] += _keyed_cw(m, _amp(noise, 16.0), wpm, np.random.default_rng(1011))
+        busy, d = _run(x)
+        seg = busy[int(t0 / d.hop_sec) : int((t0 + dur) / d.hop_sec)]
+        assert seg.any() and np.argmax(seg) * d.hop_sec <= 0.5, f"{label} +16 dB: first BUSY too late"
+        assert seg.mean() >= 0.95, f"{label} +16 dB: BUSY only {seg.mean():.0%}"
+    # A strong hop asserts without waiting for the dwell; a long dwell does not delay it.
+    x = noise.copy()
+    i, m = int(t0 * FS), int(dur * FS)
+    x[i : i + m] += _signal("tone", m, _amp(noise, 21.0), np.random.default_rng(1012))
+    busy, d = _run(x, assert_dwell_sec=1.0)
+    seg = busy[int(t0 / d.hop_sec) : int((t0 + dur) / d.hop_sec)]
+    assert seg.any() and np.argmax(seg) * d.hop_sec <= 0.3
+
+
+def test_threshold_offset_shifts_the_learned_threshold() -> None:
+    rng = np.random.default_rng(1013)
+    st = _StatBaseline(4000, 100, 2.6)
+    for _ in range(4000):
+        st.add(float(rng.normal(10.4, 2.6)))
+    st.recompute()
+    d0 = ChannelBusyDetector(fs_audio=FS)
+    hi = ChannelBusyDetector(fs_audio=FS, threshold_offset_db=2.0)
+    lo = ChannelBusyDetector(fs_audio=FS, threshold_offset_db=-2.0)
+    t0 = d0._fit_threshold(st, 9.0, 6.0, 30.0)
+    assert abs(hi._fit_threshold(st, 9.0, 6.0, 30.0) - (t0 + 2.0)) < 1e-6
+    assert abs(lo._fit_threshold(st, 9.0, 6.0, 30.0) - (t0 - 2.0)) < 1e-6
+
+
+def test_non_finite_audio_and_statistics_never_set_a_threshold() -> None:
+    d = ChannelBusyDetector(fs_audio=FS)
+    st = _StatBaseline(4000, 100, 2.6)
+    st.baseline_db, st.p50_db, st.tail_db = float("nan"), 10.0, 16.0
+    assert d._fit_threshold(st, 9.0, 6.0, 19.0) == 9.0
+    st.baseline_db, st.p50_db, st.tail_db = 17.0, 10.0, float("inf")
+    assert np.isfinite(d._fit_threshold(st, 9.0, 6.0, 19.0))
+    # NaN / inf blocks inside a run: no crash, no NaN thresholds, and noise still reads clear afterwards.
+    x = _dax_floor(1014, 100.0)
+    x[int(80 * FS) : int(80 * FS) + 4096] = np.nan
+    x[int(85 * FS) : int(85 * FS) + 4096] = np.inf
+    busy, d = _run(x)
+    assert np.isfinite(d.tonal_thresh_db) and np.isfinite(d.peak_thresh_db)
+    assert busy[int(90.0 / d.hop_sec) :].mean() <= 0.1
+    events: list[tuple[str, dict]] = []
+    h = RxAudioHealth(lambda k, info: events.append((k, info)), clock=lambda: 1.0)
+    h.note_block(float("nan"), False)
+    h.note_block(float("inf"), False)
+    assert not events
+
+
 def test_threshold_ceiling_is_relative_to_noise_and_absolute() -> None:
     d = ChannelBusyDetector(fs_audio=FS)
     rng = np.random.default_rng(1006)
@@ -218,4 +286,5 @@ def test_tx_hold_ended_is_logged_when_sending_starts_not_after_air_time() -> Non
     assert [f["what"] for _, f in holds] == ["TX held by BUSY", "TX hold ended (channel clear)"]
     t_end, ended = holds[1]
     assert air["start"] is not None and t_end <= air["start"] + 0.05, "hold end was logged after the air time"
-    assert 0.4 <= ended["held_sec"] <= 1.0, ended["held_sec"]
+    # Held from the queueing to the release at ~0.6 s; the old code also counted the 1 s of air time (~1.6 s).
+    assert 0.3 <= ended["held_sec"] <= 1.3, ended["held_sec"]

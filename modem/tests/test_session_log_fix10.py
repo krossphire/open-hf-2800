@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import queue
+import threading
 import os
 import subprocess
 import sys
@@ -46,19 +48,26 @@ def test_supervised_daemon_logs_shutdown_when_the_gui_closes(tmp_path: Path) -> 
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
     )
     assert proc.stdin is not None and proc.stdout is not None
-    deadline = time.monotonic() + 30.0
-    ready = None
-    while time.monotonic() < deadline:
-        line = proc.stdout.readline()
-        if not line:
-            break
-        if line.startswith("OHF_READY "):
-            ready = json.loads(line.split(" ", 1)[1])
-            break
-    assert ready is not None, proc.stderr.read() if proc.stderr else ""
-    assert ready["version"] == __version__
-    proc.stdin.close()  # what the GUI's supervisor does on exit
-    assert proc.wait(timeout=30) == 0
+    lines: "queue.Queue[str]" = queue.Queue()
+    threading.Thread(target=lambda: [lines.put(ln) for ln in proc.stdout], daemon=True).start()  # type: ignore[union-attr]
+    try:
+        deadline = time.monotonic() + 30.0
+        ready = None
+        while ready is None and time.monotonic() < deadline:
+            try:
+                line = lines.get(timeout=max(0.1, deadline - time.monotonic()))
+            except queue.Empty:
+                break
+            if line.startswith("OHF_READY "):
+                ready = json.loads(line.split(" ", 1)[1])
+        assert ready is not None, "daemon never printed OHF_READY"
+        assert ready["version"] == __version__
+        proc.stdin.close()  # what the GUI's supervisor does on exit
+        assert proc.wait(timeout=30) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
     logs = list(tmp_path.glob("ohf_session_*.jsonl"))
     assert len(logs) == 1
     kinds = [e["kind"] for e in _events(logs[0])]
