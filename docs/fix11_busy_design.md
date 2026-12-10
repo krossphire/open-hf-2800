@@ -20,7 +20,7 @@ the real detector code (fix10 = 9ef256a, fix11 = branch head) replayed hop by ho
    a carrier: 4–5 dB; 80 m crashes: 10–14 dB). With crest ≥ 8 dB the wideband vote is dropped, and the tonal/peak
    vote too when ≥ 85% of the passband is up (a crash's flat spectrum). Exemption: if every 5 ms block of the last
    50 ms is ≥ 6 dB over the window's p20 the energy is sustained (an SSB syllable, a data burst, a signal onset), and it
-   is never treated as static. Neon's review caught that the first version gated SSB voice and short bursts; with
+   is never treated as static. Code review caught that the first version gated SSB voice and short bursts; with
    the exemption and the 85% rule, harmonic SSB voice at +6/+10/+20 dB reads BUSY 100% (it was 42% at +10 dB before
    the fix), and 0.3 s +20 dB bursts are caught 19/19.
    I tried a learned (median + k·MAD) wideband threshold and a median-of-hops total. Neither beat the crest gate on 80 m,
