@@ -88,11 +88,16 @@ def test_signal_arriving_after_learning_is_not_learned_away() -> None:
 
 
 def test_learned_threshold_rise_is_capped_above_fixed_defaults() -> None:
+    """fix10: the ceiling is the lower of fixed + 10 dB and noise median + 8 dB (never below fixed)."""
     _, d = _run(_lumpy(np.random.default_rng(902), 90.0, 4.0))  # worst floor: learned baseline wants > +14 dB
     assert d.adapt_ready
-    assert d.tonal_thresh_db <= d.tonal_base_db + d.max_rise_db + 1e-6
-    assert d.peak_thresh_db <= d.peak_base_db + d.max_rise_db + 1e-6
-    assert d.max_rise_db <= 3.0
+    assert d.max_rise_db <= 10.0 and d.max_over_median_db <= 8.0
+    for thr, base, stat in (
+        (d.tonal_thresh_db, d.tonal_base_db, d._tonal_stat),
+        (d.peak_thresh_db, d.peak_base_db, d._peak_stat),
+    ):
+        ceiling = max(base, min(base + d.max_rise_db, stat.p50_db + d.max_over_median_db))
+        assert thr <= ceiling + 1e-6
 
 
 def test_learning_needs_30_s_spread_over_60_s() -> None:

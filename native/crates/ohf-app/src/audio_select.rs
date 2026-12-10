@@ -198,6 +198,36 @@ pub fn migrate_audio_setting(saved: &str, devices: &[AudioDeviceInfo]) -> Option
     }
 }
 
+/// True if `audio_in` or `audio_out` holds an old PortAudio index (e.g. `"66"`) that should be
+/// resolved to a device name before the daemon opens audio.
+pub fn has_legacy_numeric_audio(audio_in: &str, audio_out: &str) -> bool {
+    is_numeric(audio_in) || is_numeric(audio_out)
+}
+
+/// Resolve old numeric `audio_in` / `audio_out` values against probed device lists, in place.
+/// Returns true if anything changed (the caller saves the config).
+pub fn migrate_legacy_audio(
+    audio_in: &mut String,
+    audio_out: &mut String,
+    inputs: &[AudioDeviceInfo],
+    outputs: &[AudioDeviceInfo],
+) -> bool {
+    let mut changed = false;
+    if is_numeric(audio_in) {
+        if let Some(id) = migrate_audio_setting(audio_in, inputs) {
+            *audio_in = id;
+            changed = true;
+        }
+    }
+    if is_numeric(audio_out) {
+        if let Some(id) = migrate_audio_setting(audio_out, outputs) {
+            *audio_out = id;
+            changed = true;
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +263,24 @@ mod tests {
             audio_selection_text("66", &devs),
             "DAX Audio RX 1 (FlexRadio DAX) — Windows WASAPI"
         );
+    }
+
+    #[test]
+    fn legacy_numbers_are_resolved_before_launch_and_names_are_left_alone() {
+        let ins = dax_devices();
+        let outs = vec![dev(47, "DAX Audio TX (FlexRadio DAX)", "Windows DirectSound")];
+        assert!(has_legacy_numeric_audio("66", "DAX Audio TX (FlexRadio DAX), MME"));
+        assert!(has_legacy_numeric_audio("", "47"));
+        assert!(!has_legacy_numeric_audio("DAX Audio RX 1 (FlexRadio DAX), MME", ""));
+        let (mut a_in, mut a_out) = ("66".to_string(), "47".to_string());
+        assert!(migrate_legacy_audio(&mut a_in, &mut a_out, &ins, &outs));
+        assert_eq!(a_in, "DAX Audio RX 1 (FlexRadio DAX), Windows WASAPI");
+        assert_eq!(a_out, "DAX Audio TX (FlexRadio DAX), Windows DirectSound");
+        // Already names: nothing to do. Unknown index: left as is (the daemon reports it).
+        assert!(!migrate_legacy_audio(&mut a_in, &mut a_out, &ins, &outs));
+        let (mut u_in, mut u_out) = ("99".to_string(), String::new());
+        assert!(!migrate_legacy_audio(&mut u_in, &mut u_out, &ins, &outs));
+        assert_eq!(u_in, "99");
     }
 
     #[test]

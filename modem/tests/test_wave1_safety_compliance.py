@@ -106,7 +106,10 @@ def test_busy_detector_non_protocol_signals() -> None:
     cw_env = ((np.floor(t / 0.12) % 2) == 0).astype(np.float64)
     cw_sig = rng.normal(0.0, noise_sigma, size=len(t)) + 0.05 * cw_env * np.sin(2.0 * np.pi * 700.0 * t)
     assert _push_chunked(det, cw_sig), "Synthetic CW failed to trigger BUSY"
-    assert not _push_chunked(det, rng.normal(0.0, noise_sigma, size=int(1.2 * fs))), "BUSY failed to clear after CW stopped"
+    # fix10: the clear hold is 1.5 s (was 0.5 s), so allow the hold plus the same 0.7 s of slack as before.
+    assert not _push_chunked(det, rng.normal(0.0, noise_sigma, size=int((det.hang_sec + 0.7) * fs))), (
+        "BUSY failed to clear after CW stopped"
+    )
 
     # 5. Synthetic FT8-like 8-FSK (50 Hz wide around 1200 Hz) -> triggers BUSY!
     tones = 1200.0 + 6.25 * rng.integers(0, 8, size=10)
@@ -123,7 +126,7 @@ def test_busy_detector_non_protocol_signals() -> None:
         ph = float(ft8_phase[hi - 1])
     ft8_sig = rng.normal(0.0, noise_sigma, size=len(ft8_phase)) + 0.04 * np.sin(ft8_phase)
     assert _push_chunked(det, ft8_sig), "Synthetic FT8-like signal failed to trigger BUSY"
-    assert not _push_chunked(det, rng.normal(0.0, noise_sigma, size=int(1.2 * fs)))
+    assert not _push_chunked(det, rng.normal(0.0, noise_sigma, size=int((det.hang_sec + 0.7) * fs)))
 
     # 6. Noise steps (+3 dB, +6 dB, +10 dB) and 4 dB peak-to-peak slow drift over 30 s!
     # +3 dB step -> never busy
@@ -161,7 +164,7 @@ def test_busy_detector_non_protocol_signals() -> None:
     for sec in range(15):
         wb_10db = rng.normal(0.0, noise_sigma * np.sqrt(10.0), size=fs)
         assert _push_chunked(det_wb, wb_10db), f"Continuous +10 dB wideband signal dropped out at t={sec + 1}s!"
-    assert not _push_chunked(det_wb, rng.normal(0.0, noise_sigma, size=int(1.2 * fs)))
+    assert not _push_chunked(det_wb, rng.normal(0.0, noise_sigma, size=int((det_wb.hang_sec + 0.7) * fs)))
 
     # 8. Single brief 15 ms QRN lightning impulse should NOT falsely trigger BUSY
     qrn_burst = rng.normal(0.0, noise_sigma, size=int(0.6 * fs))

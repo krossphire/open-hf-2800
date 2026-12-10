@@ -27,6 +27,8 @@ if str(_BENCH_DIR) not in sys.path:
 
 from open_hf_bench.audio_io import write_wav_mono  # noqa: E402
 
+from .version import __version__, build_version  # noqa: E402
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
@@ -72,9 +74,12 @@ class FieldTrialLogger:
                 self._fp.flush()
 
     def log_startup(self, **config: Any) -> None:
+        build = build_version()
         self.log_event(
             "startup",
             callsign=self.callsign,
+            app_version=__version__,
+            **({"build": build} if build else {}),
             os=platform.platform(),
             python=platform.python_version(),
             **config,

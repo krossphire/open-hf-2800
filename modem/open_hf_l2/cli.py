@@ -35,6 +35,7 @@ from .qso_cli import cli_qso
 from .regulatory import evaluate_tx_policy
 from .rig_io import parse_freq_input_hz
 from .telemetry import FieldTrialLogger
+from .version import __version__ as OHF_VERSION
 from .telemetry_stream import (
     FLAG_BUSY,
     FLAG_NARROW_ONLY,
@@ -574,9 +575,12 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 narrow_mode=True,
             )
         stop_flag = False
+        stop_reason = ""
 
-        def _request_stop() -> None:
-            nonlocal stop_flag
+        def _request_stop(reason: str = "shutdown command") -> None:
+            nonlocal stop_flag, stop_reason
+            if not stop_reason:
+                stop_reason = reason
             stop_flag = True
 
         def _telemetry_flags() -> int:
@@ -716,7 +720,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 "winlink_data_port": tnc.bound_data_port if tnc is not None else None,
                 "kiss_port": kiss.bound_port if kiss is not None else None,
                 "pid": os.getpid(),
-                "version": "0.4.0-beta.6",
+                "version": OHF_VERSION,
             }
             print("OHF_READY " + json.dumps(ready, separators=(",", ":")), flush=True)
 
@@ -726,12 +730,12 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                         pass
                 except Exception:
                     pass
-                _request_stop()
+                _request_stop("GUI closed (stdin EOF)")
 
             threading.Thread(target=_watch_stdin, name="ohf-supervised-stdin", daemon=True).start()
 
-        def _sig(_signum: int, _frame: object) -> None:
-            _request_stop()
+        def _sig(signum: int, _frame: object) -> None:
+            _request_stop(f"signal {signal.Signals(signum).name}")
 
         signal.signal(signal.SIGINT, _sig)
         if hasattr(signal, "SIGTERM"):
@@ -742,6 +746,13 @@ def cli_daemon(argv: list[str] | None = None) -> int:
                 time.sleep(0.25)
         finally:
             print("\n[ohf-daemon] Shutting down cleanly...", flush=True)
+            # Log first: the GUI kills a daemon that is still closing after 4 s, so an event written only
+            # after teardown (audio, CAT, rigctld) could be lost and a normal exit would look like a crash.
+            if logger is not None:
+                try:
+                    logger.log_event("shutdown", reason=stop_reason or "stopped", status=engine.get_status())
+                except Exception:
+                    logger.log_event("shutdown", reason=stop_reason or "stopped")
             engine.stop()
             if kiss is not None:
                 kiss.stop()
@@ -752,7 +763,7 @@ def cli_daemon(argv: list[str] | None = None) -> int:
             api.stop()
             backend.close()
             if logger is not None:
-                logger.log_event("shutdown", status=engine.get_status())
+                logger.log_event("shutdown_complete")
                 logger.close()
         return 0
     finally:

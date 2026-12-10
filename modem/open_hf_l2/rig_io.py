@@ -358,15 +358,18 @@ class _StatBaseline:
     strongly correlated hop to hop, so one exceedance tends to last the 5-of-7 vote).
     """
 
-    def __init__(self, maxlen: int, min_samples: int, k_spread: float) -> None:
+    def __init__(self, maxlen: int, min_samples: int, k_spread: float, tail_pct: float = 99.0) -> None:
         self._ring = np.zeros(max(16, int(maxlen)), dtype=np.float32)
         self._n = 0
         self._pos = 0
         self.min_samples = max(8, int(min_samples))
         self.k_spread = float(k_spread)
+        self.tail_pct = float(min(max(tail_pct, 50.0), 100.0))
         self.baseline_db: float | None = None
         self.p50_db: float | None = None
         self.spread_db: float | None = None
+        # fix10: the measured upper tail (default 99th percentile) of the learned noise-only values.
+        self.tail_db: float | None = None
 
     @property
     def count(self) -> int:
@@ -384,11 +387,12 @@ class _StatBaseline:
         if self._n < self.min_samples:
             self.baseline_db = None
             return None
-        p10, p50 = (float(v) for v in np.percentile(self._ring[: self._n], [10.0, 50.0]))
+        p10, p50, tail = (float(v) for v in np.percentile(self._ring[: self._n], [10.0, 50.0, self.tail_pct]))
         spread = max(p50 - p10, 0.05)
         self.baseline_db = p50 + self.k_spread * spread
         self.p50_db = p50
         self.spread_db = spread
+        self.tail_db = tail
         return self.baseline_db
 
     def reset(self) -> None:
@@ -397,6 +401,7 @@ class _StatBaseline:
         self.baseline_db = None
         self.p50_db = None
         self.spread_db = None
+        self.tail_db = None
 
 
 class ChannelBusyDetector:
@@ -424,11 +429,22 @@ class ChannelBusyDetector:
          (Flex DAX on a dummy load read BUSY forever). Each statistic's noise distribution is learned over a
          240 s window from hops whose in-band power is within 3 dB of the floor AND that show no localized
          signal (the tonal or peak maximum staying in one place, see `_signal_evidence`), fitted robustly (see
-         `_StatBaseline`), and the threshold becomes `learned baseline + adapt_margin_db + sensitivity offset`,
-         clamped to [min, fixed default + max_rise_db]. The cap means a signal that clears the fixed default by
-         `max_rise_db` always trips BUSY, however the baseline was learned. Until `adapt_min_sec` (30 s) of quiet
-         hops spread over `adapt_spread_sec` (60 s) is learned, the fixed thresholds apply. A QSY of >= 100 Hz
-         or a mode change (`request_adaptive_reset`) drops the learned baselines and starts over.
+         `_StatBaseline`). fix10: the threshold is the lower of `learned baseline + adapt_margin_db` and the
+         measured `adapt_tail_pct` (99th) percentile of the learned noise + `adapt_tail_margin_db`, plus the
+         sensitivity offset, clamped to [min, ceiling]. The ceiling is the lower of `fixed default + max_rise_db`
+         (10 dB) and `learned noise median + max_over_median_db` (8 dB), but never below the fixed default. So a
+         signal 8 dB over the typical noise maximum, or 10 dB over the fixed default, always trips BUSY, however
+         the baseline was learned. (fix6-fix9 capped at fixed + 3 dB, which sat inside the noise on Andrew's
+         Flex DAX floor, tonal noise median +10.4 dB, and BUSY chattered about once a second.) Until
+         `adapt_min_sec` (30 s) of quiet hops spread over `adapt_spread_sec` (60 s) is learned, the fixed
+         thresholds apply. A QSY of >= 100 Hz or a mode change (`request_adaptive_reset`) drops the learned
+         baselines and starts over.
+      7. Signal-evidence trip (fix10): a hop whose tonal or peak maximum has stayed in one place (see
+         `_signal_evidence`) and is at least at the fixed default threshold counts as hot even under a higher
+         learned threshold, so weak steady CW / FT8 / RTTY / PSK keeps reading BUSY on a lumpy floor.
+      8. Dwell and clear hold (fix10): BUSY asserts only after the 5-of-7 vote has held for `assert_dwell_sec`
+         (0.15 s) and releases `hang_sec` (1.5 s) after the last hot vote, so isolated noise maxima do not
+         toggle it and short gaps inside a real transmission do not open a TX window.
     """
 
     def __init__(
@@ -443,7 +459,7 @@ class ChannelBusyDetector:
         startup_tonal_thresh_db: float = 10.5,
         peak_thresh_db: float = 8.0,
         min_signal_db: float = -95.0,
-        hang_sec: float = 0.50,
+        hang_sec: float = 1.50,
         floor_window_sec: float = 35.0,
         birdie_adapt_sec: float = 15.0,
         stopband_db: float = 25.0,
@@ -461,11 +477,16 @@ class ChannelBusyDetector:
         peak_k_spread: float = 4.3,
         tonal_min_db: float = 6.0,
         peak_min_db: float = 4.0,
-        max_rise_db: float = 3.0,
+        max_rise_db: float = 10.0,
         evidence_sec: float = 2.0,
         evidence_share: float = 0.5,
         evidence_below_base_db: float = 2.0,
         evidence_holdoff_sec: float = 4.0,
+        adapt_tail_pct: float = 99.0,
+        adapt_tail_margin_db: float = 1.5,
+        max_over_median_db: float = 8.0,
+        evidence_trip: bool = True,
+        assert_dwell_sec: float = 0.15,
     ) -> None:
         self.fs_audio = float(fs_audio)
         self.votes_window = max(1, int(votes_window))
@@ -490,9 +511,15 @@ class ChannelBusyDetector:
         self.adapt_margin_db = float(adapt_margin_db)
         self.tonal_min_db = float(tonal_min_db) + self.threshold_offset_db
         self.peak_min_db = float(peak_min_db) + self.threshold_offset_db
-        # Cap: a learned threshold never sits more than `max_rise_db` above the fixed default, so anything
-        # that clears the fixed default by that much always trips BUSY, however the baseline was learned.
+        # Ceiling: a learned threshold never sits more than `max_rise_db` above the fixed default, nor more
+        # than `max_over_median_db` above the learned noise median (but never below the fixed default), so a
+        # signal that clears either always trips BUSY, however the baseline was learned.
         self.max_rise_db = max(0.0, float(max_rise_db))
+        self.max_over_median_db = max(0.0, float(max_over_median_db))
+        self.adapt_tail_margin_db = float(adapt_tail_margin_db)
+        self.evidence_trip = bool(evidence_trip)
+        self.assert_dwell_sec = max(0.0, float(assert_dwell_sec))
+        self._hot_since: float | None = None
         self.tonal_max_db = self.tonal_base_db + self.max_rise_db
         self.peak_max_db = self.peak_base_db + self.max_rise_db
         self.min_signal_db = float(min_signal_db)
@@ -505,8 +532,8 @@ class ChannelBusyDetector:
         self.agc_settle_sec = float(agc_settle_sec)
         _adapt_min = max(16, int(round(adapt_min_sec / self.hop_sec)))
         _adapt_len = max(_adapt_min, int(round(adapt_window_sec / self.hop_sec)))
-        self._tonal_stat = _StatBaseline(_adapt_len, _adapt_min, tonal_k_spread)
-        self._peak_stat = _StatBaseline(_adapt_len, _adapt_min, peak_k_spread)
+        self._tonal_stat = _StatBaseline(_adapt_len, _adapt_min, tonal_k_spread, adapt_tail_pct)
+        self._peak_stat = _StatBaseline(_adapt_len, _adapt_min, peak_k_spread, adapt_tail_pct)
         self.adapt_ready = False
         # Learning must be spread out in time: admitted hops must fall in this many distinct 5 s slots.
         self.adapt_window_sec = float(adapt_window_sec)
@@ -525,6 +552,7 @@ class ChannelBusyDetector:
         self._evid_tonal: list[int] = []
         self._evid_until: float = -1e9
         self.last_signal_evidence: bool = False
+        self.last_evidence_hit: bool = False  # this hop only (no holdoff), for the evidence trip
         self._adaptive_reset_pending = False
 
         self._window = np.hanning(self.n_fft).astype(np.float64)
@@ -584,6 +612,7 @@ class ChannelBusyDetector:
         self._votes.clear()
         self._busy = False
         self._last_busy_sec = -1e9
+        self._hot_since = None
         self._agc_settle_until = max(self._agc_settle_until, now_s + self.agc_settle_sec)
 
     def reset_transient(self) -> None:
@@ -594,6 +623,7 @@ class ChannelBusyDetector:
         self._votes.clear()
         self._busy = False
         self._last_busy_sec = -1e9
+        self._hot_since = None
         self._prev_raw_total_db = None
         self._agc_settle_until = max(self._agc_settle_until, now_s + self.agc_settle_sec)
 
@@ -635,6 +665,7 @@ class ChannelBusyDetector:
         self._evid_tonal.clear()
         self._evid_until = -1e9
         self.last_signal_evidence = False
+        self.last_evidence_hit = False
         self.tonal_thresh_db = self.tonal_base_db
         self.peak_thresh_db = self.peak_base_db
         self.adapt_ready = False
@@ -652,7 +683,8 @@ class ChannelBusyDetector:
             if len(hist) >= self._evid_len // 2 and idx >= 0 and level >= base - self.evidence_below_base_db:
                 same = sum(1 for h in hist if h >= 0 and abs(h - idx) <= 1)
                 hits.append(same >= self.evidence_share * len(hist))
-        if any(hits):
+        self.last_evidence_hit = any(hits)
+        if self.last_evidence_hit:
             self._evid_until = now_s + self.evidence_holdoff_sec
         self.last_signal_evidence = now_s < self._evid_until
         return self.last_signal_evidence
@@ -693,9 +725,21 @@ class ChannelBusyDetector:
             self.peak_thresh_db = self.peak_base_db
             return
         self.adapt_ready = True
-        off = self.threshold_offset_db + self.adapt_margin_db
-        self.tonal_thresh_db = float(min(max(tb + off, self.tonal_min_db), self.tonal_max_db))
-        self.peak_thresh_db = float(min(max(pb + off, self.peak_min_db), self.peak_max_db))
+        self.tonal_thresh_db = self._fit_threshold(self._tonal_stat, self.tonal_base_db, self.tonal_min_db, self.tonal_max_db)
+        self.peak_thresh_db = self._fit_threshold(self._peak_stat, self.peak_base_db, self.peak_min_db, self.peak_max_db)
+
+    def _fit_threshold(self, stat: _StatBaseline, base_db: float, min_db: float, max_db: float) -> float:
+        """Learned threshold for one statistic: just above its measured noise, within [min, ceiling]."""
+        assert stat.baseline_db is not None and stat.p50_db is not None
+        learned = stat.baseline_db + self.adapt_margin_db
+        if stat.tail_db is not None:
+            # The k-spread fit assumes a Gumbel-like tail; on lighter-tailed floors the measured 99th
+            # percentile + margin is lower. Taking the lower keeps the fit at least as sensitive as fix6-fix9.
+            learned = min(learned, stat.tail_db + self.adapt_tail_margin_db)
+        learned += self.threshold_offset_db
+        ceiling = min(max_db, stat.p50_db + self.max_over_median_db + self.threshold_offset_db)
+        ceiling = max(ceiling, base_db)
+        return float(min(max(learned, min_db), ceiling))
 
     def adaptive_levels(self) -> dict[str, Any]:
         """Learned baselines behind the current tonal / peak thresholds (for logs)."""
@@ -712,6 +756,9 @@ class ChannelBusyDetector:
             "tonal_noise_p50_db": r(self._tonal_stat.p50_db),
             "peak_learned_db": r(self._peak_stat.baseline_db),
             "peak_noise_p50_db": r(self._peak_stat.p50_db),
+            "tonal_noise_p99_db": r(self._tonal_stat.tail_db),
+            "peak_noise_p99_db": r(self._peak_stat.tail_db),
+            "busy_hold_sec": r(self.hang_sec),
             "tonal_base_db": r(self.tonal_base_db),
             "peak_base_db": r(self.peak_base_db),
             "learned_hops": int(min(self._tonal_stat.count, self._peak_stat.count)),
@@ -791,6 +838,7 @@ class ChannelBusyDetector:
             self._votes.append(False)
             if len(self._votes) > self.votes_window:
                 self._votes.pop(0)
+            self._hot_since = None
             if self._busy and (now_s - self._last_busy_sec) >= self.hang_sec:
                 self._busy = False
             return
@@ -842,6 +890,7 @@ class ChannelBusyDetector:
             birdie_mask[:-dist] |= src[dist:]
 
         # 3. Tonal / narrowband detection (passband-aware so 500 Hz RX filters stay clear on noise!)
+        evidence_busy = False
         if self._sub_floor_db is None:
             # Startup (first ~0.1 s before floor initializes): compare peak vs 5th-highest subband
             # (500 Hz filter has >=6 flat passband subbands so peak - 5th stays <5 dB; CW/FT8 jumps >10 dB!)
@@ -927,6 +976,16 @@ class ChannelBusyDetector:
                 # About every 0.25 s: the percentile fits are too costly to run on every 21 ms hop.
                 self._update_adaptive_thresholds()
 
+            if (
+                self.evidence_trip
+                and not tonal_busy
+                and self.last_evidence_hit
+                and (tonal_db >= self.tonal_base_db or peak_db >= self.peak_base_db)
+            ):
+                # A maximum that stays put is a signal, not lumpy noise: hold it to the fixed default thresholds.
+                tonal_busy = True
+                evidence_busy = True
+
         self.last_tonal_db = tonal_db
         self.last_peak_db = peak_db
         frame_busy = bool(tonal_busy or wide_busy)
@@ -947,6 +1006,9 @@ class ChannelBusyDetector:
             if peak_db >= self.peak_thresh_db:
                 branches.append("peak")
                 margins["peak"] = peak_db - self.peak_thresh_db
+            if evidence_busy:
+                branches.append("evidence")
+                margins["evidence"] = max(tonal_db - self.tonal_base_db, peak_db - self.peak_base_db)
         self.last_branch = "+".join(branches)
         self.last_branch_margins = {k: round(float(v), 1) for k, v in margins.items()}
 
@@ -968,11 +1030,18 @@ class ChannelBusyDetector:
         if len(self._votes) > self.votes_window:
             self._votes.pop(0)
 
+        # fix10: assert only after the vote has held for `assert_dwell_sec`; release `hang_sec` after the last hot vote.
         if sum(self._votes) >= self.votes_needed:
-            self._last_busy_sec = now_s
-            self._busy = True
-        elif self._busy and (now_s - self._last_busy_sec) >= self.hang_sec:
-            self._busy = False
+            if self._hot_since is None:
+                self._hot_since = now_s
+            if self._busy or (now_s - self._hot_since) >= self.assert_dwell_sec - 1e-9:
+                self._busy = True
+            if self._busy:
+                self._last_busy_sec = now_s
+        else:
+            self._hot_since = None
+            if self._busy and (now_s - self._last_busy_sec) >= self.hang_sec:
+                self._busy = False
 
 
 # ---------------------------------------------------------------------------
@@ -2617,6 +2686,86 @@ def list_sounddevice_devices() -> list[dict[str, Any]]:
     return out
 
 
+class RxAudioHealth:
+    """Context for the `audio_overflow` and `rx_dropout` session-log events (fix10: logging only, no behavior change).
+
+    beta.6 logged a bare "input overflow" and nothing at all when RX audio fell to digital silence, so a log
+    could not tell a DAX dropout from the rig muting RX around our own TX. Each event now carries the uptime,
+    seconds since our last TX ended, and for a dropout how long the silence lasted and the level before it.
+    """
+
+    SILENT_DBFS = -95.0  # same digital-silence level the BUSY detector ignores
+
+    def __init__(
+        self,
+        emit: Callable[[str, dict[str, Any]], None],
+        clock: Callable[[], float] = time.monotonic,
+        min_dropout_sec: float = 0.25,
+        ongoing_sec: float = 2.0,
+    ) -> None:
+        self._emit = emit
+        self._clock = clock
+        self.min_dropout_sec = float(min_dropout_sec)
+        self.ongoing_sec = float(ongoing_sec)
+        self.started = clock()
+        self.last_tx_end: float | None = None
+        self._was_tx = False
+        self._silent_since: float | None = None
+        self._silent_ctx: dict[str, Any] = {}
+        self._ongoing_logged = False
+        self._last_level_dbfs: float | None = None
+        self.dropouts = 0
+
+    def _ctx(self, now: float) -> dict[str, Any]:
+        return {
+            "uptime_sec": round(now - self.started, 1),
+            "since_tx_end_sec": None if self.last_tx_end is None else round(now - self.last_tx_end, 2),
+        }
+
+    def note_block(self, rms: float, tx_active: bool, now: float | None = None) -> None:
+        now = self._clock() if now is None else now
+        if tx_active:
+            self._was_tx = True
+            self._end_silence(now, "tx started")
+            return
+        if self._was_tx:
+            self._was_tx = False
+            self.last_tx_end = now
+        dbfs = 20.0 * math.log10(max(float(rms), 1e-12))
+        if dbfs < self.SILENT_DBFS:
+            if self._silent_since is None:
+                self._silent_since = now
+                self._silent_ctx = {**self._ctx(now), "level_before_dbfs": self._last_level_dbfs}
+                self._ongoing_logged = False
+            elif not self._ongoing_logged and now - self._silent_since >= self.ongoing_sec:
+                self._ongoing_logged = True
+                self._emit("rx_dropout", {"status": "ongoing", "duration_sec": round(now - self._silent_since, 2), **self._silent_ctx})
+            return
+        self._last_level_dbfs = round(dbfs, 1)
+        self._end_silence(now, "audio returned")
+
+    def _end_silence(self, now: float, ended_by: str) -> None:
+        if self._silent_since is None:
+            return
+        dur = now - self._silent_since
+        self._silent_since = None
+        if dur >= self.min_dropout_sec:
+            self.dropouts += 1
+            self._emit(
+                "rx_dropout",
+                {"status": "ended", "ended_by": ended_by, "duration_sec": round(dur, 2), "count": self.dropouts,
+                 "level_after_dbfs": self._last_level_dbfs if ended_by == "audio returned" else None, **self._silent_ctx},
+            )
+
+    def note_overflow(self, count: int, status: str, tx_active: bool, rx_queue_depth: int, now: float | None = None) -> None:
+        now = self._clock() if now is None else now
+        self._emit(
+            "audio_overflow",
+            {"count": int(count), "status": status, "tx_active": bool(tx_active), "rx_queue_depth": int(rx_queue_depth),
+             "rx_silent": self._silent_since is not None, **self._ctx(now)},
+        )
+
+
 class SoundDeviceBackend(BaseRigBackend):
     """Cross-platform live 48 kHz audio backend (Windows WASAPI/MME, Linux ALSA/PipeWire, macOS CoreAudio)."""
 
@@ -2681,6 +2830,7 @@ class SoundDeviceBackend(BaseRigBackend):
         self._recent_rms: list[float] = []
         self.input_overflows: int = 0
         self.on_audio_warning: Callable[[str, dict[str, Any]], None] | None = None
+        self._rx_health = RxAudioHealth(self._emit_audio_warning)
 
         block_samples = int(0.05 * AUDIO_FS_HZ)  # 50 ms blocks
         try:
@@ -2699,15 +2849,22 @@ class SoundDeviceBackend(BaseRigBackend):
         self._proc_thread = threading.Thread(target=self._detector_loop, name="ohf-sd-rx", daemon=True)
         self._proc_thread.start()
 
+    def _emit_audio_warning(self, kind: str, info: dict[str, Any]) -> None:
+        if self.on_audio_warning is not None:
+            try:
+                self.on_audio_warning(kind, info)
+            except Exception:
+                pass
+
     def _audio_callback(self, indata: np.ndarray, _frames: int, _time_info: Any, _status: Any) -> None:
+        tx_active = self._tx_active.is_set()
         if _status and getattr(_status, "input_overflow", False):
             self.input_overflows += 1
-            if self.on_audio_warning is not None:
-                try:
-                    self.on_audio_warning("audio_overflow", {"count": self.input_overflows, "status": str(_status)})
-                except Exception:
-                    pass
-        if self._tx_active.is_set() or self._closed:
+            self._rx_health.note_overflow(self.input_overflows, str(_status), tx_active, self._raw_rx_q.qsize())
+        if self._closed:
+            return
+        if tx_active:
+            self._rx_health.note_block(0.0, True)
             return
         blk = indata[:, 0].astype(np.float64, copy=True)
         if self.on_audio_tap is not None:
@@ -2717,6 +2874,7 @@ class SoundDeviceBackend(BaseRigBackend):
                 pass
         pk = float(np.max(np.abs(blk))) if len(blk) else 0.0
         rm = float(np.sqrt(np.mean(blk ** 2))) if len(blk) else 0.0
+        self._rx_health.note_block(rm, False)
         with self._level_lock:
             self._recent_peaks.append(pk)
             self._recent_rms.append(rm)

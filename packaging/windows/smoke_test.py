@@ -83,6 +83,7 @@ def check_required_files(app_dir: Path, extra: tuple[str, ...] = ()) -> None:
         "LICENSE",
         "THIRD_PARTY_NOTICES.txt",
         "WINDOWS.md",
+        "BUILD-VERSION.txt",
         "hamlib/start-rigctld-flex.bat",
         "licenses/hamlib/COPYING.txt",
         "licenses/hamlib/COPYING.LIB.txt",

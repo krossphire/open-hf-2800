@@ -252,6 +252,8 @@ def main(argv: list[str] | None = None) -> int:
     stage_hamlib(hamlib_zip, stage_dir)
 
     shutil.copy2(REPO_ROOT / "LICENSE", stage_dir / "LICENSE")
+    # The daemon logs this label in its session-log startup event (open_hf_l2.version.build_version).
+    (stage_dir / "BUILD-VERSION.txt").write_text(version + "\n", encoding="utf-8")
     shutil.copy2(PACKAGING_DIR / "THIRD_PARTY_NOTICES.txt", stage_dir / "THIRD_PARTY_NOTICES.txt")
     shutil.copy2(REPO_ROOT / "WINDOWS.md", stage_dir / "WINDOWS.md")
     shutil.copy2(PACKAGING_DIR / "start-rigctld-flex.bat", stage_dir / "hamlib" / "start-rigctld-flex.bat")

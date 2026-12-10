@@ -999,6 +999,7 @@ impl AppController {
 
         let (host, api_port, tel_port, managed) = match cfg.daemon_mode {
             DaemonMode::ManagedLocal => {
+                let cfg = self.migrate_legacy_audio_before_launch(cfg.clone());
                 match SupervisedDaemon::spawn(
                     &cfg,
                     Arc::clone(&self.daemon_logs),
@@ -1102,6 +1103,49 @@ impl AppController {
                 st.last_notice = Some(e.to_string());
                 (self.wake_ui)();
             }
+        }
+    }
+
+    /// fix10: an old numeric `audio_in` / `audio_out` (a PortAudio index such as `"66"`) is resolved to the
+    /// device's name before the daemon opens audio, using the isolated device probe, and saved. Before, the
+    /// first start after an update opened audio by the old index (which can point at a different or silent
+    /// device) and the names were only filled in after the daemon was already running.
+    fn migrate_legacy_audio_before_launch(&self, mut cfg: ClientConfig) -> ClientConfig {
+        use crate::audio_select::{has_legacy_numeric_audio, migrate_legacy_audio};
+        if !has_legacy_numeric_audio(&cfg.audio_in, &cfg.audio_out) {
+            return cfg;
+        }
+        let (inputs, outputs, _ports, _probe_err) = probe_local_devices(&cfg);
+        if !migrate_legacy_audio(&mut cfg.audio_in, &mut cfg.audio_out, &inputs, &outputs) {
+            return cfg;
+        }
+        let mut st = self.state.lock().unwrap();
+        st.config.audio_in = cfg.audio_in.clone();
+        st.config.audio_out = cfg.audio_out.clone();
+        if st.audio_inputs.is_empty() && st.audio_outputs.is_empty() {
+            st.audio_inputs = inputs;
+            st.audio_outputs = outputs;
+        }
+        let res = st.config.save_profile(st.profile_name.as_deref());
+        st.last_notice = Some(match res {
+            Ok(_) => format!(
+                "Audio devices saved by name: in \"{}\", out \"{}\"",
+                cfg.audio_in, cfg.audio_out
+            ),
+            Err(e) => format!("Config save failed: {e}"),
+        });
+        drop(st);
+        (self.wake_ui)();
+        cfg
+    }
+
+    /// fix10: on GUI exit, stop a managed daemon right away (Shutdown command, then close its stdin and wait)
+    /// so it logs its shutdown event and closes the session log, instead of relying on `Drop`, which does not
+    /// run while other threads still hold the controller. A remote daemon is left running.
+    pub fn shutdown_managed_daemon_on_exit(&self) {
+        let managed = self.supervisor.lock().map(|s| s.is_some()).unwrap_or(false);
+        if managed {
+            self.stop_or_disconnect();
         }
     }
 

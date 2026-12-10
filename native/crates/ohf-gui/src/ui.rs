@@ -2579,6 +2579,7 @@ impl eframe::App for OhfGuiApp {
             self.cal_hold_active = false;
             self.ctrl.stop_calibrate_tx_sync();
         }
+        self.ctrl.shutdown_managed_daemon_on_exit();
     }
 }
 
