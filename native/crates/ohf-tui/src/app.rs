@@ -86,6 +86,9 @@ pub enum InputMode {
 pub enum SetupField {
     Callsign,
     Grid,
+    PskReporterEnabled,
+    PskReporterAntenna,
+    PskReporterRig,
     PwrDbm,
     DaemonMode,
     RemoteHost,
@@ -118,6 +121,9 @@ impl SetupField {
     pub const ALL: &'static [Self] = &[
         Self::Callsign,
         Self::Grid,
+        Self::PskReporterEnabled,
+        Self::PskReporterAntenna,
+        Self::PskReporterRig,
         Self::PwrDbm,
         Self::DaemonMode,
         Self::RemoteHost,
@@ -150,6 +156,9 @@ impl SetupField {
         match self {
             Self::Callsign => "Callsign",
             Self::Grid => "Maidenhead Grid",
+            Self::PskReporterEnabled => "PSKReporter Spotting (Enter=toggle)",
+            Self::PskReporterAntenna => "PSKReporter Antenna (optional)",
+            Self::PskReporterRig => "PSKReporter Rig (optional)",
             Self::PwrDbm => "TX Power (dBm)",
             Self::DaemonMode => "Daemon Mode (Enter=toggle)",
             Self::RemoteHost => "Remote Daemon Host",
@@ -183,6 +192,21 @@ impl SetupField {
         match self {
             Self::Callsign => cfg.callsign.clone(),
             Self::Grid => cfg.grid.clone(),
+            Self::PskReporterEnabled => yes_no(cfg.pskreporter_enabled).into(),
+            Self::PskReporterAntenna => {
+                if cfg.pskreporter_antenna.is_empty() {
+                    "(none)".into()
+                } else {
+                    cfg.pskreporter_antenna.clone()
+                }
+            }
+            Self::PskReporterRig => {
+                if cfg.pskreporter_rig.is_empty() {
+                    "(none)".into()
+                } else {
+                    cfg.pskreporter_rig.clone()
+                }
+            }
             Self::PwrDbm => cfg.pwr_dbm.to_string(),
             Self::DaemonMode => match cfg.daemon_mode {
                 DaemonMode::ManagedLocal => "ManagedLocal (supervised)".into(),
@@ -809,7 +833,7 @@ impl TuiApp {
                                     None
                                 }
                             });
-                        let sub = if st.config.narrow_only {
+                        let sub = if st.effective_narrow_only() {
                             "OHF500".to_owned()
                         } else {
                             "OHF2800".to_owned()
@@ -1017,6 +1041,10 @@ impl TuiApp {
     fn activate_setup_field(&mut self, field: SetupField) {
         let mut st = self.ctrl.state.lock().unwrap();
         match field {
+            SetupField::PskReporterEnabled => {
+                st.config.pskreporter_enabled = !st.config.pskreporter_enabled;
+                self.setup_dirty = true;
+            }
             SetupField::DaemonMode => {
                 st.config.daemon_mode = match st.config.daemon_mode {
                     DaemonMode::ManagedLocal => DaemonMode::Remote,
@@ -1062,8 +1090,9 @@ impl TuiApp {
                 self.setup_dirty = true;
             }
             SetupField::NarrowOnly => {
-                st.config.narrow_only = !st.config.narrow_only;
-                self.setup_dirty = true;
+                let next = !st.config.narrow_only;
+                drop(st);
+                self.ctrl.set_narrow_only_setup(next);
             }
             SetupField::BandplanProfile => {
                 let ids: Vec<String> = st
@@ -1089,12 +1118,14 @@ impl TuiApp {
                 self.ctrl.set_enforce_bandplan(next);
             }
             SetupField::NarrowSlotsEnabled => {
-                st.config.narrow_slots_enabled = !st.config.narrow_slots_enabled;
-                self.setup_dirty = true;
+                let next = !st.config.narrow_slots_enabled;
+                drop(st);
+                self.ctrl.set_narrow_slots_live(next);
             }
             SetupField::CwIdEnabled => {
-                st.config.cw_id_enabled = !st.config.cw_id_enabled;
-                self.setup_dirty = true;
+                let next = !st.config.cw_id_enabled;
+                drop(st);
+                self.ctrl.set_cw_id_live(next);
             }
             SetupField::QsyAutoSameBand => {
                 let next = !st.config.qsy_auto_same_band;
@@ -1153,6 +1184,8 @@ impl TuiApp {
             }
             other => {
                 let cur = match other {
+                    SetupField::PskReporterAntenna => st.config.pskreporter_antenna.clone(),
+                    SetupField::PskReporterRig => st.config.pskreporter_rig.clone(),
                     SetupField::AudioIn => st.config.audio_in.clone(),
                     SetupField::AudioOut => st.config.audio_out.clone(),
                     SetupField::TxExpireSec => st
@@ -1187,6 +1220,8 @@ impl TuiApp {
             match field {
                 SetupField::Callsign => st.config.callsign = trimmed.to_ascii_uppercase(),
                 SetupField::Grid => st.config.grid = trimmed.to_owned(),
+                SetupField::PskReporterAntenna => st.config.pskreporter_antenna = trimmed.to_owned(),
+                SetupField::PskReporterRig => st.config.pskreporter_rig = trimmed.to_owned(),
                 SetupField::PwrDbm => match trimmed.parse::<u8>() {
                     Ok(v) if v <= 60 => st.config.pwr_dbm = v,
                     _ => err = Some("TX Power dBm must be 0..=60".into()),
@@ -1555,7 +1590,7 @@ mod tests {
         let cmd_deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < cmd_deadline {
             let cmds = received_cmds.lock().unwrap();
-            let saw_freq = cmds.iter().any(|c| c.contains("SET_FREQ") && c.contains("14115000"));
+            let saw_freq = cmds.iter().any(|c| c.contains("SET_FREQ") && c.contains("14145000"));
             let saw_abort = cmds.iter().any(|c| c.contains("\"ABORT\""));
             if saw_freq && saw_abort {
                 break;
@@ -1566,8 +1601,8 @@ mod tests {
         {
             let cmds = received_cmds.lock().unwrap();
             assert!(
-                cmds.iter().any(|c| c.contains("SET_FREQ") && c.contains("14115000")),
-                "expected SET_FREQ 14115000, got: {cmds:?}"
+                cmds.iter().any(|c| c.contains("SET_FREQ") && c.contains("14145000")),
+                "expected SET_FREQ 14145000, got: {cmds:?}"
             );
             assert!(
                 cmds.iter().any(|c| c.contains("\"ABORT\"")),
@@ -1745,6 +1780,64 @@ mod tests {
     }
 
     #[test]
+    fn heard_list_log_key_uses_live_narrow_submode_issue_70() {
+        let tmp = std::env::temp_dir().join(format!("ohf_tui_heard_log_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let cfg = ClientConfig {
+            callsign: "NT7S".into(),
+            narrow_only: false, // Setup's permanent narrow lock is OFF
+            adif_log_path: tmp.join("log.adi").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let ctrl = Arc::new(AppController::new(cfg, Arc::new(|| {})));
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.heard.insert(
+                "W7AW".into(),
+                ohf_app::HeardEntry {
+                    callsign: "W7AW".into(),
+                    last_seen: chrono::Utc::now(),
+                    snr_db: 6.0,
+                    evm_db: -18.0,
+                    carrier_hz: 1150.0,
+                    rf_freq_hz: None,
+                    gear: "N1".into(),
+                    grid: "CN87".into(),
+                    caps: Vec::new(),
+                    last_kind: "CQ".into(),
+                    rx_count: 1,
+                },
+            );
+            // Session switched to 500 Hz narrow live (`/qsy 40m n` with auto-narrow on).
+            st.link_status = Some(
+                serde_json::from_value(serde_json::json!({
+                    "callsign": "NT7S", "state": "IDLE", "peer": null, "session_id": 0,
+                    "tx_gear": "N1", "tx_bps": 240,
+                    "narrow_only": true, "narrow_locked": false, "unattended": false,
+                    "regulatory_blocks": 0, "channel_busy": false, "ignore_busy": false,
+                    "session_carrier_hz": 1500.0, "narrow_slots_hz": [],
+                    "monitor_dgrams": false, "dial_freq_hz": 7_044_000.0, "rx_snr_db": null, "rx_evm_db": null,
+                    "tx_check": { "state": "none", "reports": 0 },
+                    "rx_cfo_hz": 0.0, "hum_freq_hz": 0.0, "delay_spread_ms": 0.0,
+                    "doppler_coherence": 1.0, "tx_queue_bytes": 0, "pending_dgrams": 0,
+                    "pending_beacons": 0, "heard_count": 1, "in_flight_seq": null,
+                    "in_flight_rv": null, "frames_tx": 0, "frames_rx": 0, "harq_repairs_tx": 0,
+                    "harq_repairs_rx": 0, "bytes_tx_app": 0, "bytes_rx_app": 0,
+                    "bytes_tx_wire": 0, "id_due_in_sec": 580.0
+                }))
+                .unwrap(),
+            );
+        }
+        let mut app = TuiApp::new(Arc::clone(&ctrl), false);
+        app.active_tab = TuiTab::RapidQso;
+        app.handle_key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+
+        let submode = ctrl.state.lock().unwrap().qso_log.last().map(|q| q.submode.clone());
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(submode.as_deref(), Some("OHF500"));
+    }
+
+    #[test]
     fn unbound_ctrl_and_alt_chords_do_not_type_letters() {
         let ctrl = Arc::new(AppController::new(ClientConfig::default(), Arc::new(|| {})));
         let mut app = TuiApp::new(ctrl, false);
@@ -1856,5 +1949,56 @@ mod tests {
         );
         app.activate_setup_field(SetupField::AudioIn);
         assert_eq!(ctrl.state.lock().unwrap().config.audio_in, "");
+    }
+
+    #[test]
+    fn setup_tab_toggles_and_edits_pskreporter_fields() {
+        let ctrl = Arc::new(AppController::new(ClientConfig::default(), Arc::new(|| {})));
+        let mut app = TuiApp::new(Arc::clone(&ctrl), false);
+
+        assert_eq!(SetupField::PskReporterEnabled.label(), "PSKReporter Spotting (Enter=toggle)");
+        assert_eq!(SetupField::PskReporterAntenna.label(), "PSKReporter Antenna (optional)");
+        assert_eq!(SetupField::PskReporterRig.label(), "PSKReporter Rig (optional)");
+
+        {
+            let cfg = &ctrl.state.lock().unwrap().config;
+            assert!(!cfg.pskreporter_enabled);
+            assert_eq!(SetupField::PskReporterEnabled.value_from(cfg), "OFF");
+            assert_eq!(SetupField::PskReporterAntenna.value_from(cfg), "(none)");
+            assert_eq!(SetupField::PskReporterRig.value_from(cfg), "(none)");
+        }
+
+        // Toggle PSKReporter spotting on via Enter activation.
+        app.activate_setup_field(SetupField::PskReporterEnabled);
+        assert!(app.setup_dirty);
+        assert!(ctrl.state.lock().unwrap().config.pskreporter_enabled);
+        assert_eq!(
+            SetupField::PskReporterEnabled.value_from(&ctrl.state.lock().unwrap().config),
+            "ON"
+        );
+
+        // Entering edit mode on empty Antenna/Rig starts with an empty buffer, not "(none)".
+        app.activate_setup_field(SetupField::PskReporterAntenna);
+        assert_eq!(app.input_mode, InputMode::SetupEdit);
+        assert_eq!(app.setup_edit_buf, "");
+        app.input_mode = InputMode::Normal;
+
+        app.setup_dirty = false;
+        app.apply_setup_text_edit(SetupField::PskReporterAntenna, "  EFHW 40-10  ");
+        assert!(app.setup_dirty);
+        assert_eq!(ctrl.state.lock().unwrap().config.pskreporter_antenna, "EFHW 40-10");
+        assert_eq!(
+            SetupField::PskReporterAntenna.value_from(&ctrl.state.lock().unwrap().config),
+            "EFHW 40-10"
+        );
+
+        app.setup_dirty = false;
+        app.apply_setup_text_edit(SetupField::PskReporterRig, "IC-7300");
+        assert!(app.setup_dirty);
+        assert_eq!(ctrl.state.lock().unwrap().config.pskreporter_rig, "IC-7300");
+        assert_eq!(
+            SetupField::PskReporterRig.value_from(&ctrl.state.lock().unwrap().config),
+            "IC-7300"
+        );
     }
 }

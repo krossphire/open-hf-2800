@@ -414,6 +414,39 @@ fn with_resolvable_profile(
     (out, note)
 }
 
+fn udp_backend_blocks_live_pskreporter(backend: &str, host: &str, port: u16) -> bool {
+    if !backend.trim().eq_ignore_ascii_case("udp") {
+        return false;
+    }
+    let effective_port = if port == 0 {
+        crate::config::DEFAULT_PSKREPORTER_PORT
+    } else {
+        port
+    };
+    if effective_port != crate::config::DEFAULT_PSKREPORTER_PORT {
+        return false;
+    }
+    let norm_host = host.trim().trim_end_matches('.');
+    norm_host.is_empty() || norm_host.eq_ignore_ascii_case(crate::config::DEFAULT_PSKREPORTER_HOST)
+}
+
+fn pskreporter_udp_skip_notice(cfg: &ClientConfig) -> Option<String> {
+    if cfg.pskreporter_enabled
+        && udp_backend_blocks_live_pskreporter(
+            &cfg.audio_backend,
+            cfg.effective_pskreporter_host(),
+            cfg.effective_pskreporter_port(),
+        )
+    {
+        Some(
+            "[supervisor] PSKReporter: live reporting skipped on simulated UDP backend; use a loopback/custom host to test"
+                .to_owned(),
+        )
+    } else {
+        None
+    }
+}
+
 pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) -> Vec<String> {
     let mut args = vec![
         "--supervised".into(),
@@ -533,6 +566,11 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
         args.push(cfg.winlink_ctrl_port.to_string());
         args.push("--tnc-data-port".into());
         args.push(cfg.winlink_data_port.to_string());
+        let vara_ver = cfg.tnc_vara_version.trim();
+        if !vara_ver.is_empty() {
+            args.push("--tnc-vara-version".into());
+            args.push(vara_ver.into());
+        }
     } else {
         args.push("--tnc-ctrl-port".into());
         args.push("0".into());
@@ -549,6 +587,37 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
         args.push(cfg.log_dir.trim().into());
         if cfg.save_failed_wavs {
             args.push("--save-failed-wavs".into());
+        }
+    }
+    if cfg.pskreporter_enabled
+        && !udp_backend_blocks_live_pskreporter(
+            &cfg.audio_backend,
+            cfg.effective_pskreporter_host(),
+            cfg.effective_pskreporter_port(),
+        )
+    {
+        args.push("--pskreporter".into());
+        args.push("--pskreporter-host".into());
+        args.push(cfg.effective_pskreporter_host().into());
+        args.push("--pskreporter-port".into());
+        args.push(cfg.effective_pskreporter_port().to_string());
+        let mode = cfg.pskreporter_mode.trim();
+        if !mode.is_empty() {
+            args.push("--pskreporter-mode".into());
+            args.push(mode.into());
+        }
+        let ant = cfg.effective_pskreporter_antenna();
+        if !ant.is_empty() {
+            args.push("--pskreporter-antenna".into());
+            args.push(ant.into());
+        }
+        let rig = cfg.effective_pskreporter_rig();
+        if !rig.is_empty() {
+            args.push("--pskreporter-rig".into());
+            args.push(rig.into());
+        }
+        if cfg.pskreporter_include_hdr_only {
+            args.push("--pskreporter-include-hdr-only".into());
         }
     }
 
@@ -638,6 +707,11 @@ impl SupervisedDaemon {
         let registry = ProfileRegistry::load_from_dir(&default_profiles_dir());
         let (cfg_eff, profile_note) = with_resolvable_profile(cfg, &registry);
         if let Some(note) = profile_note {
+            if let Ok(mut l) = logs.lock() {
+                l.push_back(note);
+            }
+        }
+        if let Some(note) = pskreporter_udp_skip_notice(&cfg_eff) {
             if let Ok(mut l) = logs.lock() {
                 l.push_back(note);
             }
@@ -1113,6 +1187,109 @@ mod tests {
         cfg.audio_backend = "udp".into();
         let args = build_daemon_args(&cfg, None);
         assert!(args.windows(2).any(|w| w[0] == "--freq-hz" && w[1] == "14115000"));
+    }
+
+    #[test]
+    fn pskreporter_daemon_args_omitted_by_default_and_passed_when_enabled() {
+        let mut cfg = ClientConfig::default();
+        let default_args = build_daemon_args(&cfg, None);
+        assert!(
+            !default_args.iter().any(|a| a.starts_with("--pskreporter")),
+            "default config must not enable PSKReporter: {default_args:?}"
+        );
+
+        // Enabling falls back to qsl_ant and qsl_rig when pskreporter_* are blank
+        cfg.pskreporter_enabled = true;
+        cfg.qsl_ant = "40/20m Dipole".into();
+        cfg.qsl_rig = "IC-7300".into();
+        let args = build_daemon_args(&cfg, None);
+        assert!(args.iter().any(|a| a == "--pskreporter"));
+        assert!(args.windows(2).any(|w| w == ["--pskreporter-host", "report.pskreporter.info"]));
+        assert!(args.windows(2).any(|w| w == ["--pskreporter-port", "4739"]));
+        assert!(!args.iter().any(|a| a == "--pskreporter-mode"));
+        assert!(args.windows(2).any(|w| w == ["--pskreporter-antenna", "40/20m Dipole"]));
+        assert!(args.windows(2).any(|w| w == ["--pskreporter-rig", "IC-7300"]));
+        assert!(!args.iter().any(|a| a == "--pskreporter-include-hdr-only"));
+
+        // Explicit antenna/rig/host/port/mode and include_hdr_only override defaults & QSL fallbacks
+        cfg.pskreporter_antenna = "Hexbeam".into();
+        cfg.pskreporter_rig = "Flex 6400".into();
+        cfg.pskreporter_host = "127.0.0.1".into();
+        cfg.pskreporter_port = 14739;
+        cfg.pskreporter_mode = "OHF2800".into();
+        cfg.pskreporter_include_hdr_only = true;
+        let args2 = build_daemon_args(&cfg, None);
+        assert!(args2.windows(2).any(|w| w == ["--pskreporter-host", "127.0.0.1"]));
+        assert!(args2.windows(2).any(|w| w == ["--pskreporter-port", "14739"]));
+        assert!(args2.windows(2).any(|w| w == ["--pskreporter-mode", "OHF2800"]));
+        assert!(args2.windows(2).any(|w| w == ["--pskreporter-antenna", "Hexbeam"]));
+        assert!(args2.windows(2).any(|w| w == ["--pskreporter-rig", "Flex 6400"]));
+        assert!(args2.iter().any(|a| a == "--pskreporter-include-hdr-only"));
+    }
+
+    #[test]
+    fn pskreporter_omitted_for_udp_live_target_but_allowed_for_loopback() {
+        let mut cfg = ClientConfig {
+            audio_backend: "udp".into(),
+            pskreporter_enabled: true,
+            ..Default::default()
+        };
+        let live_args = build_daemon_args(&cfg, None);
+        assert!(
+            !live_args.iter().any(|a| a.starts_with("--pskreporter")),
+            "udp backend with default live host must omit --pskreporter*: {live_args:?}"
+        );
+
+        cfg.pskreporter_host = "127.0.0.1".into();
+        let loopback_args = build_daemon_args(&cfg, None);
+        assert!(loopback_args.iter().any(|a| a == "--pskreporter"));
+        assert!(loopback_args
+            .windows(2)
+            .any(|w| w == ["--pskreporter-host", "127.0.0.1"]));
+    }
+
+    #[test]
+    fn pskreporter_udp_skip_notice_emitted_only_when_udp_blocks_live_target() {
+        let mut cfg = ClientConfig {
+            audio_backend: "udp".into(),
+            pskreporter_enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            pskreporter_udp_skip_notice(&cfg).as_deref(),
+            Some("[supervisor] PSKReporter: live reporting skipped on simulated UDP backend; use a loopback/custom host to test")
+        );
+
+        cfg.pskreporter_enabled = false;
+        assert_eq!(pskreporter_udp_skip_notice(&cfg), None);
+
+        cfg.pskreporter_enabled = true;
+        cfg.pskreporter_host = "127.0.0.1".into();
+        assert_eq!(pskreporter_udp_skip_notice(&cfg), None);
+
+        cfg.pskreporter_host.clear();
+        cfg.audio_backend = "sounddevice".into();
+        assert_eq!(pskreporter_udp_skip_notice(&cfg), None);
+    }
+
+    #[test]
+    fn tnc_vara_version_flag_omitted_when_blank_and_passed_when_set() {
+        let mut cfg = ClientConfig {
+            winlink_enabled: true,
+            ..Default::default()
+        };
+        let args_default = build_daemon_args(&cfg, None);
+        assert!(!args_default.iter().any(|a| a == "--tnc-vara-version"));
+
+        cfg.tnc_vara_version = "4.9.5".into();
+        let args_custom = build_daemon_args(&cfg, None);
+        assert!(args_custom
+            .windows(2)
+            .any(|w| w[0] == "--tnc-vara-version" && w[1] == "4.9.5"));
+
+        cfg.winlink_enabled = false;
+        let args_disabled = build_daemon_args(&cfg, None);
+        assert!(!args_disabled.iter().any(|a| a == "--tnc-vara-version"));
     }
 
 }
