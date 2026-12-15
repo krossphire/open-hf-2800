@@ -5,7 +5,7 @@
 Adds opt-in, receiver-only PSKReporter reception reporting to `ohf-modemd`, `ohf-app`, and `ohf-gui`:
 
 - **`ohf-modemd` (`native/crates/ohf-modemd/src/pskreporter.rs`, `main.rs`):** Pure-Rust UDP IPFIX (RFC 5101) encoder, spot filtering, `(base_call, band)` deduplication, and a background reporter thread wired to `ohf-modemd` CLI flags (`--pskreporter`, `--no-pskreporter`, `--pskreporter-host`, `--pskreporter-port`, `--pskreporter-mode`, `--pskreporter-antenna`, `--pskreporter-rig`, `--pskreporter-include-hdr-only`).
-- **`ohf-app` (`config.rs`, `supervisor.rs`):** Persistent `client.toml` settings (`pskreporter_*`, defaulting to disabled) with antenna/rig fallbacks (`pskreporter_antenna` → `qsl_ant`; `pskreporter_rig` → `qsl_rig` → matching `RIGCTLD_PRESETS` radio preset name) and managed-daemon argument passing.
+- **`ohf-app` (`config.rs`, `supervisor.rs`):** Persistent `client.toml` settings (`pskreporter_*`, defaulting to disabled) with antenna/rig fallbacks (`pskreporter_antenna` → `qsl_ant`; `pskreporter_rig` → selected managed-`rigctld` radio preset display name → `qsl_rig`) and managed-daemon argument passing. A preset counts only when PTT is managed `rigctld` and the model, path, and baud match. Default model numbers on a VOX config do not fill in a rig name.
 - **`ohf-gui` (`ui.rs`) & docs (`docs/16-gui-operator-guide.md`):** Setup & Calibration opt-in checkbox, optional Antenna/Rig fields, missing callsign/grid/frequency notices, and operator documentation.
 
 ## Privacy
@@ -49,12 +49,13 @@ WSJT-X was consulted only as a reference for the PSKReporter IPFIX protocol; no 
 
 ## Field test
 
-A packet sent to the PSKReporter test port (`14739`) from `K5PO` / `EM26vl` parsed cleanly with both templates and contained 0 spots. The live PSKReporter map did not list the monitor afterwards, likely because there were 0 spots (this explanation is unverified).
+On 2026-12-15 a datagram from receiver **K5PO / EM26vl** sent to test port **14739** was parsed cleanly by pskreporter.info's packet analysis (`psk-analysis`): both templates OK, 0 spots. The live map did not list the station as a monitor. The likely reason is that the datagram carried 0 spots. That live-map behavior is unverified.
 
 ## Open questions
 
-1. **Mode string:** Which mode string should PSKReporter record for HF2800 signals? It is currently `"HF2800"` (configurable via `--pskreporter-mode`).
-2. **SNR reference bandwidth:** Which reference bandwidth should the reported SNR be measured in?
+1. **Monitor listing with zero spots:** Whether a receiver-only datagram is enough for the live map to list the station as a monitor. Unverified; the 2026-12-15 test did not appear.
+2. **Mode string:** Whether the collector accepts and displays `HF2800` (the default, configurable via `--pskreporter-mode`).
+3. **SNR reference bandwidth:** The reporter forwards the decoder's SNR as a signed byte. How that figure relates to a 2500 Hz reference, and whether narrow-mode reports need an offset, is not settled.
 
 ## How to test
 
@@ -64,7 +65,7 @@ A packet sent to the PSKReporter test port (`14739`) from `K5PO` / `EM26vl` pars
    ```
 2. **Enable in GUI Setup:** Open **Setup & Calibration**, set your callsign, Maidenhead grid, and CAT (or a manual dial frequency), check **Report stations I decode to PSKReporter (and show this station as a monitor)**, and click **Save & Start / Restart Modem**.
 3. **Inspect packets against a local UDP listener or the PSKReporter test port:** Launch `ohf-modemd` with `--pskreporter --pskreporter-host 127.0.0.1 --pskreporter-port <local_port>` (for a local UDP listener) or `--pskreporter --pskreporter-port 14739` (PSKReporter's test collector).
-4. **Check daemon logs:** Open the **Daemon Log** drawer via the **`Logs`** toggle (or watch `ohf-modemd` stdout) and verify:
-   - `[ohf-modemd] PSKReporter: reporting enabled for <CALL> / <GRID> to <host>:<port> (mode <mode>, rig <rig>)`
-   - `[ohf-modemd] PSKReporter: sent N spot(s) to <host>:<port> (receiver-only)` or `[ohf-modemd] PSKReporter: sent 0 spots to <host>:<port> (receiver-only monitor report)`
+4. **Check daemon logs:** Open the **Daemon Log** drawer via the **`Logs`** toggle. The lines are on `ohf-modemd` stderr, so the drawer prefixes them with `[stderr]`. They are not copied into the JSONL session log. A terminal launch shows the same text on stderr:
+   - `[ohf-modemd] PSKReporter: started <CALL>/<GRID> -> <host>:<port> (mode <mode>, rig <rig>)`
+   - `[ohf-modemd] PSKReporter: sent N spot(s) to <host>:<port> (receiver-only)` when N is 0, and without the parenthetical when N is greater than 0.
 5. **Confirm disabled behavior:** Uncheck the option (or omit `--pskreporter`), restart the daemon, and confirm no PSKReporter startup line appears and no UDP packets are sent.
